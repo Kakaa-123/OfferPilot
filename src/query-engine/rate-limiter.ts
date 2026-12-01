@@ -1,44 +1,42 @@
-/**
- * 令牌桶限流：以恒定速率补充令牌，调用前消费。
- * acquire 会等待到有足够令牌；tryAcquire 立即返回，不等待。
- */
-export class TokenBucket {
+/** 令牌桶限流：以恒定速率补充令牌，调用前消费，桶空时排队等待。 */
+export class TokenBucketLimiter {
   private tokens: number;
   private lastRefill: number;
+  private queue: Array<{ resolve: () => void }> = [];
 
   constructor(
-    private readonly capacity: number,
-    private readonly refillPerSecond: number,
-    tokens?: number,
+    private readonly maxTokens: number, // 桶容量
+    private readonly refillRate: number, // 每秒补充多少
   ) {
-    this.tokens = tokens ?? capacity;
+    this.tokens = maxTokens;
     this.lastRefill = Date.now();
+  }
+
+  async acquire(): Promise<void> {
+    this.refill();
+    if (this.tokens >= 1) {
+      this.tokens -= 1;
+      return;
+    }
+
+    return new Promise((resolve) => {
+      this.queue.push({ resolve });
+      setTimeout(() => this.processQueue(), 1000 / this.refillRate);
+    });
   }
 
   private refill(): void {
     const now = Date.now();
     const elapsed = (now - this.lastRefill) / 1000;
-    this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerSecond);
+    this.tokens = Math.min(this.maxTokens, this.tokens + elapsed * this.refillRate);
     this.lastRefill = now;
   }
 
-  async acquire(count = 1): Promise<void> {
-    // 等待直到有足够令牌，不抛错；超时由外部 context 负责取消。
-    for (;;) {
-      this.refill();
-      if (this.tokens >= count) {
-        this.tokens -= count;
-        return;
-      }
-      const waitMs = Math.max(1, Math.ceil(((count - this.tokens) / this.refillPerSecond) * 1000));
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-  }
-
-  tryAcquire(count = 1): boolean {
+  private processQueue(): void {
     this.refill();
-    if (this.tokens < count) return false;
-    this.tokens -= count;
-    return true;
+    while (this.tokens >= 1 && this.queue.length > 0) {
+      this.tokens -= 1;
+      this.queue.shift()!.resolve();
+    }
   }
 }

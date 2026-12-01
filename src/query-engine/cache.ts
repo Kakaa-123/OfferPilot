@@ -1,53 +1,49 @@
+import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
+import type { ParsedResponse, StreamParams } from './types.js';
 
-export interface CacheEntry<T> {
-  value: T;
-  expiresAt: number;
-}
+/** 语义缓存：相同请求（model+messages+tools+temperature）命中直接复用，SQLite 持久化。 */
+export class QueryCache {
+  private db: Database.Database;
 
-/**
- * 精确匹配缓存：以「模型 + 消息 + 工具 + 参数」的哈希作为键，
- * 相同请求直接复用上一次结果，避免重复调用模型。
- */
-export class ResponseCache<T = unknown> {
-  private store = new Map<string, CacheEntry<T>>();
-
-  constructor(
-    private readonly ttlMs = 5 * 60 * 1000,
-    private readonly maxEntries = 1000,
-  ) {}
-
-  key(input: unknown): string {
-    return createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  constructor(dbPath: string) {
+    this.db = new Database(dbPath);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS query_cache (
+        key TEXT PRIMARY KEY,
+        response TEXT NOT NULL,
+        tokens_saved INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      )
+    `);
   }
 
-  get(key: string): T | undefined {
-    const entry = this.store.get(key);
-    if (!entry) return undefined;
-    if (Date.now() > entry.expiresAt) {
-      this.store.delete(key);
-      return undefined;
-    }
-    return entry.value;
+  get(key: string): ParsedResponse | null {
+    const row = this.db.prepare(
+      "SELECT response FROM query_cache WHERE key = ? AND expires_at > datetime('now')",
+    ).get(key) as { response: string } | undefined;
+    return row ? (JSON.parse(row.response) as ParsedResponse) : null;
   }
 
-  set(key: string, value: T): void {
-    if (this.store.size >= this.maxEntries) {
-      const first = this.store.keys().next().value;
-      if (first !== undefined) this.store.delete(first);
-    }
-    this.store.set(key, { value, expiresAt: Date.now() + this.ttlMs });
+  set(key: string, response: ParsedResponse, ttlSeconds: number): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO query_cache (key, response, tokens_saved, created_at, expires_at)
+      VALUES (?, ?, ?, datetime('now'), datetime('now', '+' || ? || ' seconds'))
+    `).run(key, JSON.stringify(response), response.usage.inputTokens, ttlSeconds);
   }
 
-  invalidate(key: string): void {
-    this.store.delete(key);
+  generateKey(params: StreamParams): string {
+    const payload = JSON.stringify({
+      model: params.model,
+      messages: params.messages,
+      tools: params.tools?.map((t) => t.name),
+      temperature: params.temperature,
+    });
+    return createHash('sha256').update(payload).digest('hex').slice(0, 16);
   }
 
-  clear(): void {
-    this.store.clear();
-  }
-
-  get size(): number {
-    return this.store.size;
+  evictExpired(): number {
+    return this.db.prepare("DELETE FROM query_cache WHERE expires_at <= datetime('now')").run().changes;
   }
 }

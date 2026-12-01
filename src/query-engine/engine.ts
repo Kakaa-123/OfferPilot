@@ -1,61 +1,82 @@
 import type { LLMProvider, ParsedResponse, QueryParams, StreamEvent } from './types.js';
-import { ProviderRouter, type ProviderConfig } from './router.js';
+import { ProviderRouter, ModelRouter, type ProviderConfig } from './router.js';
 import { StreamCollector } from './stream.js';
 import { withRetry, type RetryOptions } from './retry.js';
-import { ResponseCache } from './cache.js';
-import { TokenBucket } from './rate-limiter.js';
+import { QueryEngineError } from './errors.js';
+import { QueryCache } from './cache.js';
+import { TokenBucketLimiter } from './rate-limiter.js';
+import { TokenCounter, type TokenBudgetInput } from './token-counter.js';
 
 export interface QueryEngineOptions {
   providers: ProviderConfig[];
-  defaultProvider?: string;
   retry?: RetryOptions;
-  cache?: ResponseCache<ParsedResponse>;
-  rateLimiter?: TokenBucket;
+  cachePath?: string;
+  cacheTtlSeconds?: number;
+  rateLimit?: number;
+  refillRate?: number;
+  budget?: Partial<TokenBudgetInput>;
 }
 
 export class QueryEngine {
   private router = new ProviderRouter();
+  private taskRouter = new ModelRouter();
   private retryOpts: RetryOptions;
-  private cache?: ResponseCache<ParsedResponse>;
-  private rateLimiter?: TokenBucket;
+  private cache?: QueryCache;
+  private cacheTtl: number;
+  private rateLimiter: TokenBucketLimiter;
+  private tokenCounter: TokenCounter;
 
   constructor(opts: QueryEngineOptions) {
     for (const config of opts.providers) {
       this.router.register(config);
     }
     this.retryOpts = opts.retry ?? {};
-    this.cache = opts.cache;
-    this.rateLimiter = opts.rateLimiter;
+    this.cache = opts.cachePath ? new QueryCache(opts.cachePath) : undefined;
+    this.cacheTtl = opts.cacheTtlSeconds ?? 3600;
+    this.rateLimiter = new TokenBucketLimiter(opts.rateLimit ?? 10, opts.refillRate ?? 2);
+    this.tokenCounter = new TokenCounter(opts.budget);
   }
 
   async query(params: QueryParams): Promise<ParsedResponse> {
-    const { provider, model } = this.router.resolve(params.model);
+    // 1. 预算检查
+    const budgetCheck = this.tokenCounter.checkBudget();
+    if (!budgetCheck.ok) {
+      throw new QueryEngineError(budgetCheck.reason ?? 'budget exceeded', 'rate_limit', false);
+    }
 
-    const cache = this.cache;
-    const cacheKey =
-      cache && params.useCache
-        ? cache.key({
-            model,
-            messages: params.messages,
-            tools: params.tools,
-            systemPrompt: params.systemPrompt,
-            temperature: params.temperature,
-            maxTokens: params.maxTokens,
-          })
-        : undefined;
+    // 2. 路由选择
+    let resolved: { provider: LLMProvider; model: string };
+    if (params.task) {
+      const route = this.taskRouter.resolve(params.task);
+      const byName = this.router.resolve(route.provider);
+      resolved = { provider: byName.provider, model: route.model };
+    } else {
+      resolved = this.router.resolve(params.model);
+    }
+    const { provider, model } = resolved;
 
-    if (cacheKey) {
-      const hit = cache!.get(cacheKey);
+    // 3. 缓存检查
+    const streamParams = {
+      model,
+      messages: params.messages,
+      tools: params.tools,
+      maxTokens: params.maxTokens,
+      temperature: params.temperature,
+      systemPrompt: params.systemPrompt,
+    };
+    let cacheKey: string | undefined;
+    if (this.cache && params.useCache !== false) {
+      cacheKey = this.cache.generateKey(streamParams);
+      const hit = this.cache.get(cacheKey);
       if (hit) return hit;
     }
 
-    if (this.rateLimiter) {
-      await this.rateLimiter.acquire();
-    }
+    // 4. 限流等待
+    await this.rateLimiter.acquire();
 
+    // 5. 带重试的模型调用
     const result = await withRetry(async () => {
       const collector = new StreamCollector();
-
       const stream = provider.stream({
         model,
         messages: params.messages,
@@ -78,15 +99,19 @@ export class QueryEngine {
       return collector.result();
     }, this.retryOpts);
 
-    if (cacheKey) {
-      cache!.set(cacheKey, result);
+    // 6. 记录 token 消耗
+    this.tokenCounter.record(result.usage, provider.name);
+
+    // 7. 写入缓存
+    if (cacheKey && this.cache && result.type === 'text') {
+      this.cache.set(cacheKey, result, params.cacheTtl ?? this.cacheTtl);
     }
+
     return result;
   }
 
   async *streamRaw(params: QueryParams): AsyncIterable<StreamEvent> {
     const { provider, model } = this.router.resolve(params.model);
-
     const stream = provider.stream({
       model,
       messages: params.messages,
@@ -96,7 +121,6 @@ export class QueryEngine {
       systemPrompt: params.systemPrompt,
       abortSignal: params.abortSignal,
     });
-
     for await (const event of stream) {
       yield event;
     }
@@ -109,5 +133,9 @@ export class QueryEngine {
 
   listProviders(): string[] {
     return this.router.listProviders();
+  }
+
+  getUsageSummary(): string {
+    return this.tokenCounter.getSummary();
   }
 }
