@@ -13,6 +13,14 @@ export class ConcurrencyPool {
     }
   }
 
+  async runAll<T>(tasks: Array<() => Promise<T>>): Promise<T[]> {
+    return Promise.all(tasks.map((task) => this.run(task)));
+  }
+
+  getStats(): { running: number; queued: number; max: number } {
+    return { running: this.running, queued: this.queue.length, max: this.maxConcurrency };
+  }
+
   private acquire(): Promise<void> {
     if (this.running < this.maxConcurrency) {
       this.running++;

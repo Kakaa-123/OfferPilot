@@ -219,7 +219,7 @@ ${dimension ?? '自动识别'}
     }
 
     try {
-      const jsonMatch = result.output.match(/\{[\s\S]*\}/);
+      const jsonMatch = (result.output as string).match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         const llmResult = JSON.parse(jsonMatch[0]);
         return {

@@ -27,4 +27,14 @@ export class ToolRegistry {
   has(name: string): boolean {
     return this.tools.has(name);
   }
+
+  getSchemasFor(names: string[]): ToolSchema[] {
+    return names
+      .map((name) => this.tools.get(name)?.schema)
+      .filter((schema): schema is ToolSchema => !!schema);
+  }
+
+  resolve(name: string): ToolDefinition | undefined {
+    return this.tools.get(name);
+  }
 }

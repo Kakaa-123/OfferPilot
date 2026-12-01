@@ -21,7 +21,15 @@ import {
   progressUpdateHook,
   MetricCollector,
 } from './hooks/index.js';
-import { SubAgentRuntime } from './sub-agent/index.js';
+import {
+  SubAgentRuntime,
+  Orchestrator,
+  CONTENT_AGENT,
+  EXPRESSION_AGENT,
+  SPEECH_AGENT,
+  REPORT_AGENT,
+  DIAGNOSTICIAN_AGENT,
+} from './sub-agent/index.js';
 import { createDispatchSubAgent } from './tools/builtin/dispatch-sub-agent.js';
 import { setDiagnoseSubAgent } from './tools/builtin/diagnose-answer.js';
 import { createCommandParser } from './command/index.js';
@@ -107,18 +115,13 @@ export function createApp(opts?: AppOptions) {
   const checkpointManager = new CheckpointManager(sessionManager.database, 5);
   const restorer = new SessionRestorer(sessionManager, checkpointManager);
 
-  const subAgentRuntime = new SubAgentRuntime(queryEngine, {
-    maxConcurrency: 3,
-    toolRegistry,
-  });
-
-  subAgentRuntime.register({ id: 'diagnostician', role: 'diagnostician', systemPrompt: '', tools: [], maxIterations: 1 });
-  subAgentRuntime.register({ id: 'interviewer', role: 'interviewer', systemPrompt: '' });
-  subAgentRuntime.register({ id: 'researcher', role: 'researcher', systemPrompt: '' });
-  subAgentRuntime.register({ id: 'reporter', role: 'reporter', systemPrompt: '' });
-  subAgentRuntime.register({ id: 'jd-analyst', role: 'jd-analyst', systemPrompt: '' });
-  subAgentRuntime.register({ id: 'resume-optimizer', role: 'resume-optimizer', systemPrompt: '' });
-  subAgentRuntime.register({ id: 'gap-analyzer', role: 'gap-analyzer', systemPrompt: '' });
+  const subAgentRuntime = new SubAgentRuntime(queryEngine, toolRegistry);
+  subAgentRuntime.register(CONTENT_AGENT);
+  subAgentRuntime.register(EXPRESSION_AGENT);
+  subAgentRuntime.register(SPEECH_AGENT);
+  subAgentRuntime.register(REPORT_AGENT);
+  subAgentRuntime.register(DIAGNOSTICIAN_AGENT);
+  const orchestrator = new Orchestrator(subAgentRuntime, { maxConcurrency: 3 });
 
   toolRegistry.register(createDispatchSubAgent(subAgentRuntime));
   setDiagnoseSubAgent(subAgentRuntime);
@@ -154,7 +157,7 @@ export function createApp(opts?: AppOptions) {
     abortSignal: opts?.abortSignal,
   });
 
-  return { agent, dispatcher, sessionManager, checkpointManager, restorer, queryEngine, toolRegistry, memoryStore, memoryRetriever, memoryTriggers, commandParser, hookPipeline, metricCollector, subAgentRuntime };
+  return { agent, dispatcher, sessionManager, checkpointManager, restorer, queryEngine, toolRegistry, memoryStore, memoryRetriever, memoryTriggers, commandParser, hookPipeline, metricCollector, subAgentRuntime, orchestrator };
 }
 
 function buildProviders() {
