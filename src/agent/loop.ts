@@ -1,24 +1,23 @@
 import type { Message, ParsedResponse, QueryParams, TokenUsage, ToolCall } from '../query-engine/types.js';
 import type { QueryEngine } from '../query-engine/engine.js';
 import type { ToolRegistry } from '../tools/registry.js';
-import type { PermissionGate } from '../permission/gate.js';
 import type { SessionManager } from '../session/manager.js';
+import type { Session } from '../session/types.js';
 import type { CheckpointManager } from '../session/checkpoint.js';
 import type { MemoryRetriever } from '../memory/retriever.js';
 import type { MemoryTriggers } from '../memory/triggers.js';
-import type { HookPipeline } from '../hooks/pipeline.js';
+import type { Dispatcher } from './dispatcher.js';
 import { logger } from '../logger.js';
 
 export interface AgentConfig {
   queryEngine: QueryEngine;
   toolRegistry: ToolRegistry;
-  permissionGate: PermissionGate;
+  dispatcher: Dispatcher;
   sessionManager: SessionManager;
   systemPrompt?: string;
   checkpointManager?: CheckpointManager;
   memoryRetriever?: MemoryRetriever;
   memoryTriggers?: MemoryTriggers;
-  hookPipeline?: HookPipeline;
   maxIterations?: number;
   maxBudgetTokens?: number;
   defaultModel?: string;
@@ -114,7 +113,7 @@ export class AgentLoop {
         cm.addMessage({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
 
         const toolResults = await Promise.all(
-          response.toolCalls.map((toolCall) => this.executeTool(toolCall, sessionId)),
+          response.toolCalls.map((toolCall) => this.executeTool(toolCall, session)),
         );
 
         for (let j = 0; j < response.toolCalls.length; j++) {
@@ -151,51 +150,15 @@ export class AgentLoop {
 
   private async executeTool(
     toolCall: ToolCall,
-    sessionId: string,
+    session: Session,
   ): Promise<{ output: string; isError?: boolean }> {
-    const { toolRegistry, permissionGate, hookPipeline } = this.config;
+    this.config.onToolCall?.(toolCall.name, toolCall.input);
 
-    const tool = toolRegistry.get(toolCall.name);
-    if (!tool) {
-      return { output: `Tool "${toolCall.name}" not found`, isError: true };
-    }
-
-    const decision = await permissionGate.checkTool({ name: toolCall.name, input: toolCall.input }, sessionId);
-    if (!decision.allowed) {
-      return { output: `Permission denied: ${decision.rule.reason}`, isError: true };
-    }
-
-    let input = toolCall.input;
-
-    if (hookPipeline) {
-      const preResult = await hookPipeline.runPreTool({
-        sessionId,
-        toolName: toolCall.name,
-        input,
-      });
-      if (!preResult.proceed) {
-        return { output: `Skipped by hook: ${preResult.reason}`, isError: true };
-      }
-      input = preResult.input;
-    }
-
-    this.config.onToolCall?.(toolCall.name, input);
-
-    const toolStart = Date.now();
-    let result = await toolRegistry.execute(toolCall.name, input, { sessionId });
-
-    if (hookPipeline) {
-      result = await hookPipeline.runPostTool({
-        sessionId,
-        toolName: toolCall.name,
-        input,
-        result,
-      });
-    }
+    const result = await this.config.dispatcher.execute(toolCall, session);
 
     this.config.onToolResult?.(toolCall.name, result.output);
 
-    logger.debug('tool executed', { tool: toolCall.name, duration: Date.now() - toolStart, success: result.success });
+    logger.debug('tool executed', { tool: toolCall.name, success: result.success });
 
     return { output: result.output, isError: result.isError ?? !result.success };
   }

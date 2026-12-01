@@ -21,7 +21,38 @@ export class AuditLogger {
       );
       CREATE INDEX IF NOT EXISTS idx_audit_session ON permission_audit(session_id);
       CREATE INDEX IF NOT EXISTS idx_audit_time ON permission_audit(timestamp);
+
+      CREATE TABLE IF NOT EXISTS tool_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        input_summary TEXT NOT NULL,
+        output_summary TEXT NOT NULL,
+        success INTEGER NOT NULL,
+        timestamp TEXT NOT NULL
+      );
     `);
+  }
+
+  logToolExecution(record: {
+    sessionId: string;
+    toolName: string;
+    inputSummary: string;
+    outputSummary: string;
+    success: boolean;
+    timestamp: string;
+  }): void {
+    this.db.prepare(`
+      INSERT INTO tool_audit (session_id, tool_name, input_summary, output_summary, success, timestamp)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      record.sessionId,
+      record.toolName,
+      record.inputSummary,
+      record.outputSummary,
+      record.success ? 1 : 0,
+      record.timestamp,
+    );
   }
 
   log(sessionId: string, toolCall: { name: string; input: Record<string, unknown> }, decision: PermissionDecision): void {

@@ -1,14 +1,26 @@
-import { QueryEngine } from './query-engine/index.js';
+import { QueryEngine, TokenBudget } from './query-engine/index.js';
 import { ClaudeProvider } from './query-engine/providers/claude.js';
 import { OpenAIProvider } from './query-engine/providers/openai.js';
 import { DeepSeekProvider } from './query-engine/providers/deepseek.js';
 import { MockProvider } from './query-engine/providers/mock.js';
 import { createToolRegistry } from './tools/index.js';
-import { PermissionGate } from './permission/index.js';
+import { PermissionGate, AuditLogger } from './permission/index.js';
 import { SessionManager, CheckpointManager, SessionRestorer } from './session/index.js';
 import { MemoryStore, MemoryRetriever, MemoryTriggers } from './memory/index.js';
 import { AgentLoop } from './agent/index.js';
-import { HookPipeline, inputSanitizerHook, tokenCounterHook } from './hooks/index.js';
+import { Dispatcher } from './agent/dispatcher.js';
+import { Compressor, DEFAULT_CONTEXT_CONFIG } from './context/index.js';
+import {
+  HookPipeline,
+  createPermissionCheckHook,
+  inputSanitizeHook,
+  createBudgetCheckHook,
+  createAuditLogHook,
+  createResultCompressHook,
+  createMemoryTriggerHook,
+  progressUpdateHook,
+  MetricCollector,
+} from './hooks/index.js';
 import { SubAgentRuntime } from './sub-agent/index.js';
 import { createDispatchSubAgent } from './tools/builtin/dispatch-sub-agent.js';
 import { setDiagnoseSubAgent } from './tools/builtin/diagnose-answer.js';
@@ -94,7 +106,11 @@ export function createApp(opts?: AppOptions) {
   });
 
   const toolRegistry = createToolRegistry();
-  const permissionGate = new PermissionGate();
+  const auditLogger = new AuditLogger();
+  const permissionGate = new PermissionGate(undefined, undefined, auditLogger);
+  const compressor = new Compressor();
+  const tokenBudget = new TokenBudget(DEFAULT_CONTEXT_CONFIG.maxTotalTokens);
+  const metricCollector = new MetricCollector();
   const sessionManager = opts?.sessionManager ?? new SessionManager(opts?.sessionDbPath ?? 'data/sessions.db');
   const memoryStore = opts?.memoryStore ?? new MemoryStore(opts?.memoryDbPath ?? 'data/memory.db');
   const memoryRetriever = new MemoryRetriever(memoryStore);
@@ -119,8 +135,16 @@ export function createApp(opts?: AppOptions) {
   setDiagnoseSubAgent(subAgentRuntime);
 
   const hookPipeline = new HookPipeline();
-  hookPipeline.register(inputSanitizerHook);
-  hookPipeline.register(tokenCounterHook);
+  hookPipeline.register(createPermissionCheckHook(permissionGate));
+  hookPipeline.register(inputSanitizeHook);
+  hookPipeline.register(createBudgetCheckHook(tokenBudget));
+  hookPipeline.register(createAuditLogHook(auditLogger));
+  hookPipeline.register(createResultCompressHook(compressor));
+  hookPipeline.register(createMemoryTriggerHook(memoryTriggers));
+  hookPipeline.register(progressUpdateHook);
+  hookPipeline.register(metricCollector.createHook());
+
+  const dispatcher = new Dispatcher(toolRegistry, hookPipeline);
 
   const commandParser = new CommandParser();
   commandParser.register(helpCommand);
@@ -136,13 +160,12 @@ export function createApp(opts?: AppOptions) {
   const agent = new AgentLoop({
     queryEngine,
     toolRegistry,
-    permissionGate,
+    dispatcher,
     sessionManager,
     systemPrompt: SYSTEM_PROMPT,
     checkpointManager,
     memoryRetriever,
     memoryTriggers,
-    hookPipeline,
     defaultModel: opts?.model,
     onTextDelta: opts?.onTextDelta,
     onThinkingDelta: opts?.onThinkingDelta,
@@ -151,7 +174,7 @@ export function createApp(opts?: AppOptions) {
     abortSignal: opts?.abortSignal,
   });
 
-  return { agent, sessionManager, checkpointManager, restorer, queryEngine, toolRegistry, memoryStore, memoryRetriever, memoryTriggers, commandParser, hookPipeline, subAgentRuntime };
+  return { agent, dispatcher, sessionManager, checkpointManager, restorer, queryEngine, toolRegistry, memoryStore, memoryRetriever, memoryTriggers, commandParser, hookPipeline, metricCollector, subAgentRuntime };
 }
 
 function buildProviders() {
