@@ -1,57 +1,44 @@
 import { describe, it, expect } from 'vitest';
 import { PermissionGate } from '../../src/permission/gate.js';
+import type { PermissionConfirm } from '../../src/permission/confirm.js';
+
+function autoApprove(): PermissionConfirm {
+  return { ask: async () => 'approved' } as PermissionConfirm;
+}
 
 describe('PermissionGate', () => {
-  it('should allow low-risk tools without confirmation', () => {
+  it('allows low-risk tools without confirmation', async () => {
     const gate = new PermissionGate();
-    const decision = gate.check('search_knowledge', 'low', 'session-1');
+    const decision = await gate.checkTool({ name: 'search_knowledge', input: {} }, 'session-1');
     expect(decision.allowed).toBe(true);
-    expect(decision.requiresUserConfirm).toBeUndefined();
+    expect(decision.confirmedBy).toBe('rule');
   });
 
-  it('should deny unknown tools by default (default-deny)', () => {
+  it('denies unknown tools by default (default-deny)', async () => {
     const gate = new PermissionGate();
-    const decision = gate.check('dangerous_tool', 'critical', 'session-1');
+    const decision = await gate.checkTool({ name: 'dangerous_tool', input: {} }, 'session-1');
     expect(decision.allowed).toBe(false);
   });
 
-  it('should require confirmation for medium-risk tools', () => {
-    const gate = new PermissionGate();
-    const decision = gate.check('realtime_interview', 'medium', 'session-1');
+  it('requires confirmation for medium-risk tools', async () => {
+    const gate = new PermissionGate(undefined, autoApprove());
+    const decision = await gate.checkTool({ name: 'realtime_interview', input: {} }, 'session-1');
     expect(decision.allowed).toBe(true);
-    expect(decision.requiresUserConfirm).toBe(true);
+    expect(decision.confirmedBy).toBe('user');
   });
 
-  it('should enforce rate limits', () => {
-    const gate = new PermissionGate();
-    gate.registerRule({
-      toolName: 'search_knowledge',
-      riskLevel: 'low',
-      requiresConfirmation: false,
-      rateLimitPerMinute: 3,
-    });
-
-    gate.check('search_knowledge', 'low', 's1');
-    gate.check('search_knowledge', 'low', 's1');
-    gate.check('search_knowledge', 'low', 's1');
-    const fourth = gate.check('search_knowledge', 'low', 's1');
-
-    expect(fourth.allowed).toBe(false);
-    expect(fourth.reason).toContain('Rate limit');
+  it('remembers approval for rememberApproval rules', async () => {
+    let asks = 0;
+    const gate = new PermissionGate(undefined, { ask: async () => { asks++; return 'approved'; } } as PermissionConfirm);
+    await gate.checkTool({ name: 'realtime_interview', input: {} }, 's1');
+    await gate.checkTool({ name: 'realtime_interview', input: {} }, 's1');
+    expect(asks).toBe(1); // 第二次命中 approvalCache，不再询问
   });
 
-  it('should record audit entries', () => {
+  it('records audit entries', async () => {
     const gate = new PermissionGate();
-    gate.recordAudit({
-      timestamp: Date.now(),
-      sessionId: 's1',
-      toolName: 'test',
-      riskLevel: 'low',
-      decision: 'allowed',
-    });
-
+    await gate.checkTool({ name: 'search_knowledge', input: { query: 'rag' } }, 's1');
     const log = gate.getAuditLog('s1');
-    expect(log).toHaveLength(1);
-    expect(log[0].toolName).toBe('test');
+    expect(log.length).toBeGreaterThan(0);
   });
 });

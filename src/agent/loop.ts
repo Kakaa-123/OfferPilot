@@ -170,19 +170,9 @@ export class AgentLoop {
       return { output: `Tool "${toolCall.name}" not found`, isError: true };
     }
 
-    const decision = permissionGate.check(toolCall.name, tool.riskLevel, sessionId);
+    const decision = await permissionGate.checkTool({ name: toolCall.name, input: toolCall.input }, sessionId);
     if (!decision.allowed) {
-      return { output: `Permission denied: ${decision.reason}`, isError: true };
-    }
-
-    if (decision.requiresUserConfirm) {
-      if (!this.config.onPermissionRequest) {
-        return { output: `Tool "${toolCall.name}" requires user confirmation but no handler is configured`, isError: true };
-      }
-      const confirmed = await this.config.onPermissionRequest(toolCall.name, toolCall.input);
-      if (!confirmed) {
-        return { output: `User denied execution of "${toolCall.name}"`, isError: true };
-      }
+      return { output: `Permission denied: ${decision.rule.reason}`, isError: true };
     }
 
     let input = toolCall.input;
@@ -212,15 +202,6 @@ export class AgentLoop {
         result,
       });
     }
-
-    permissionGate.recordAudit({
-      timestamp: Date.now(),
-      sessionId,
-      toolName: toolCall.name,
-      riskLevel: tool.riskLevel,
-      decision: decision.requiresUserConfirm ? 'confirmed' : 'allowed',
-      input,
-    });
 
     this.config.onToolResult?.(toolCall.name, result.output);
 

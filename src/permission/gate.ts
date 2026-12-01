@@ -1,61 +1,123 @@
-import type { RiskLevel } from '../tools/types.js';
-import type { AuditEntry, PermissionDecision, PermissionRule } from './types.js';
+import type { PermissionDecision, PermissionRule } from './types.js';
 import { DEFAULT_RULES } from './rules.js';
+import { PermissionConfirm } from './confirm.js';
+import { AuditLogger } from './audit.js';
 
 export class PermissionGate {
-  private rules = new Map<string, PermissionRule>();
-  private auditLog: AuditEntry[] = [];
-  private callCounts = new Map<string, { count: number; windowStart: number }>();
+  private rules: PermissionRule[];
+  private approvalCache = new Map<string, boolean>(); // 记住用户的确认结果
+  private confirm: PermissionConfirm;
+  private audit: AuditLogger;
 
-  constructor(rules: PermissionRule[] = DEFAULT_RULES) {
-    for (const rule of rules) {
-      this.registerRule(rule);
-    }
+  constructor(rules?: PermissionRule[], confirm?: PermissionConfirm, audit?: AuditLogger) {
+    this.rules = rules ?? DEFAULT_RULES;
+    this.confirm = confirm ?? new PermissionConfirm();
+    this.audit = audit ?? new AuditLogger();
   }
 
-  registerRule(rule: PermissionRule): void {
-    this.rules.set(rule.toolName, rule);
-  }
+  async checkTool(toolCall: { name: string; input: Record<string, unknown> }, sessionId: string): Promise<PermissionDecision> {
+    const rule = this.findMatchingRule(toolCall);
 
-  check(toolName: string, _riskLevel: RiskLevel, sessionId: string): PermissionDecision {
-    const rule = this.rules.get(toolName);
-
-    // 默认拒绝：没有规则匹配一律拦截
     if (!rule) {
-      return { allowed: false, reason: `默认拒绝：工具 "${toolName}" 无权限规则` };
+      const decision: PermissionDecision = {
+        allowed: false,
+        rule: { id: 'default-deny', name: '默认拒绝', match: { type: 'tool_name', pattern: '*' }, level: 'critical', action: 'deny', reason: '无匹配规则' },
+        timestamp: new Date().toISOString(),
+      };
+      this.audit.log(sessionId, toolCall, decision);
+      return decision;
     }
 
-    // 限流
-    if (rule.rateLimitPerMinute) {
-      const key = `${sessionId}:${toolName}`;
-      const now = Date.now();
-      const tracker = this.callCounts.get(key);
-      if (tracker && now - tracker.windowStart < 60000) {
-        if (tracker.count >= rule.rateLimitPerMinute) {
-          return { allowed: false, reason: 'Rate limit exceeded' };
-        }
-        tracker.count++;
-      } else {
-        this.callCounts.set(key, { count: 1, windowStart: now });
-      }
+    let decision: PermissionDecision;
+    switch (rule.action) {
+      case 'allow':
+        decision = { allowed: true, rule, confirmedBy: 'rule', timestamp: new Date().toISOString() };
+        break;
+      case 'deny':
+        decision = { allowed: false, rule, timestamp: new Date().toISOString() };
+        break;
+      case 'confirm':
+        decision = await this.handleConfirm(rule, toolCall);
+        break;
+      default:
+        decision = { allowed: false, rule, timestamp: new Date().toISOString() };
     }
 
-    // 风险分级：critical 拒绝；high/需确认 → 用户确认；其余放行
-    if (rule.riskLevel === 'critical') {
-      return { allowed: false, reason: 'critical 操作一律拒绝' };
-    }
-    if (rule.riskLevel === 'high' || rule.requiresConfirmation) {
-      return { allowed: true, requiresUserConfirm: true };
-    }
-    return { allowed: true };
+    this.audit.log(sessionId, toolCall, decision);
+    return decision;
   }
 
-  recordAudit(entry: AuditEntry): void {
-    this.auditLog.push(entry);
+  addRule(rule: PermissionRule): void {
+    this.rules.unshift(rule); // 新规则优先级最高
   }
 
-  getAuditLog(sessionId?: string): AuditEntry[] {
-    if (!sessionId) return this.auditLog;
-    return this.auditLog.filter((e) => e.sessionId === sessionId);
+  clearApprovalCache(): void {
+    this.approvalCache.clear();
+  }
+
+  getAuditLog(sessionId?: string): unknown[] {
+    return this.audit.getSessionLog(sessionId ?? '');
+  }
+
+  getStats(): { total: number; allowed: number; denied: number; confirmed: number } {
+    return this.audit.getStats();
+  }
+
+  private async handleConfirm(rule: PermissionRule, toolCall: { name: string; input: Record<string, unknown> }): Promise<PermissionDecision> {
+    const cacheKey = `${rule.id}:${toolCall.name}`;
+    if (rule.rememberApproval && this.approvalCache.has(cacheKey)) {
+      return {
+        allowed: this.approvalCache.get(cacheKey)!,
+        rule,
+        confirmedBy: 'remembered',
+        timestamp: new Date().toISOString(),
+      };
+    }
+
+    const result = await this.confirm.ask({
+      toolName: toolCall.name,
+      reason: rule.reason,
+      level: rule.level,
+      details: this.formatToolDetails(toolCall),
+    });
+
+    const allowed = result === 'approved';
+    if (rule.rememberApproval) {
+      this.approvalCache.set(cacheKey, allowed);
+    }
+    return { allowed, rule, confirmedBy: 'user', timestamp: new Date().toISOString() };
+  }
+
+  private findMatchingRule(toolCall: { name: string; input: Record<string, unknown> }): PermissionRule | null {
+    for (const rule of this.rules) {
+      if (this.matchesRule(rule, toolCall)) return rule;
+    }
+    return null;
+  }
+
+  private matchesRule(rule: PermissionRule, toolCall: { name: string; input: Record<string, unknown> }): boolean {
+    const { match } = rule;
+    switch (match.type) {
+      case 'tool_name':
+        return typeof match.pattern === 'string'
+          ? toolCall.name === match.pattern
+          : match.pattern.test(toolCall.name);
+      case 'tool_arg':
+        return toolCall.name === match.tool &&
+          (typeof match.pattern === 'string'
+            ? String(toolCall.input[match.arg]) === match.pattern
+            : (match.pattern as RegExp).test(String(toolCall.input[match.arg])));
+      case 'operation':
+        return false; // operation 类型由调用方显式标记
+      default:
+        return false;
+    }
+  }
+
+  private formatToolDetails(toolCall: { name: string; input: Record<string, unknown> }): string {
+    const args = Object.entries(toolCall.input)
+      .map(([k, v]) => `  ${k}: ${String(v).slice(0, 100)}`)
+      .join('\n');
+    return `工具: ${toolCall.name}\n参数:\n${args}`;
   }
 }
