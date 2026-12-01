@@ -107,6 +107,26 @@ npm run build-kb -- --dir knowledge --db data/agent.db
 DB_PATH=data/agent.db PORT=3002 npm run serve:legacy
 ```
 
+## 后续改动规范（给未来的维护者）
+
+改了代码/文档后，请按下面格式同步更新本文件：
+
+1. **先提交**：commit message 用 Conventional Commit（`feat:` / `fix:` / `refactor:` / `docs:` / `chore:`）。
+2. **在本文件「改动记录」最顶部（最新在上）加一条**：
+   - 标题 = `<commit hash> <commit message>`
+   - 下面用 `-` 逐条写**改了什么**（改哪个文件、行为怎么变、加/删了什么）。
+3. **改 agents 也一样**：新增/修改子 Agent 角色、Orchestrator、角色接线、agent 用到的工具，都按上面格式记一条，不要只改代码不改 README。
+4. **提交前先验证**：`tsc --noEmit` 和 `vitest run tests/unit tests/e2e` 都要通过再 push。
+
+示例：
+
+```markdown
+### `abc1234` feat(ts): 新增 resume-matcher 子 Agent
+
+- `sub-agent/roles.ts`：新增 `RESUME_MATCHER` 角色，tools 白名单 `analyze_jd` + `match_resume_jd`。
+- `app.ts`：注册该角色并接进 `Orchestrator.diagnoseQuestion`。
+```
+
 ## 原项目
 
 [ranxi2001/OfferPilot](https://github.com/ranxi2001/OfferPilot)
