@@ -219,15 +219,18 @@ ${dimension ?? '自动识别'}
     }
 
     try {
-      const jsonMatch = (result.output as string).match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const llmResult = JSON.parse(jsonMatch[0]);
+      let llmResult: unknown = result.output;
+      if (typeof result.output === 'string') {
+        const jsonMatch = result.output.match(/\{[\s\S]*\}/);
+        llmResult = jsonMatch ? JSON.parse(jsonMatch[0]) : null;
+      }
+      if (llmResult && typeof llmResult === 'object') {
         return {
           success: true,
           output: JSON.stringify({
             question,
             dimension: dimension ?? 'auto-detect',
-            ...llmResult,
+            ...(llmResult as Record<string, unknown>),
             answerLength: answer.length,
             source: 'llm-diagnosed',
           }),
