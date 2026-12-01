@@ -1,42 +1,79 @@
-import type { CommandContext, CommandHandler, CommandResult } from './types.js';
+import type { Command, CommandResult, ParsedArgs } from './types.js';
+import type { Session } from '../session/types.js';
 
 export class CommandParser {
-  private handlers = new Map<string, CommandHandler>();
+  private commands = new Map<string, Command>();
+  private aliasMap = new Map<string, string>(); // alias → command name
 
-  register(handler: CommandHandler): void {
-    this.handlers.set(handler.name, handler);
-    for (const alias of handler.aliases) {
-      this.handlers.set(alias, handler);
+  register(cmd: Command): void {
+    this.commands.set(cmd.name, cmd);
+    for (const alias of cmd.aliases) {
+      this.aliasMap.set(alias, cmd.name);
     }
   }
 
   isCommand(input: string): boolean {
-    return input.startsWith('/');
+    return input.trimStart().startsWith('/');
   }
 
-  async execute(input: string, ctx: CommandContext): Promise<CommandResult> {
-    const parts = input.slice(1).split(/\s+/);
-    const name = parts[0]?.toLowerCase();
-    const args = parts.slice(1);
+  parse(input: string): { command: Command; args: ParsedArgs } | null {
+    if (!this.isCommand(input)) return null;
 
-    if (!name) {
-      return { output: '无效命令', shouldContinue: true };
-    }
+    const trimmed = input.trimStart().slice(1); // 去掉 /
+    const parts = trimmed.split(/\s+/);
+    const name = (parts[0] ?? '').toLowerCase();
 
-    const handler = this.handlers.get(name);
-    if (!handler) {
-      const available = this.listCommands().map((c) => `/${c.name}`).join(', ');
-      return { output: `未知命令 "/${name}"\n可用命令：${available}`, shouldContinue: true };
-    }
+    const resolvedName = this.aliasMap.get(name) ?? name;
+    const command = this.commands.get(resolvedName);
+    if (!command) return null;
 
-    return handler.execute(args, ctx);
+    const args = this.parseArgs(parts.slice(1));
+    return { command, args };
   }
 
-  listCommands(): CommandHandler[] {
-    const unique = new Map<string, CommandHandler>();
-    for (const handler of this.handlers.values()) {
-      unique.set(handler.name, handler);
+  async execute(input: string, session: Session): Promise<CommandResult> {
+    const parsed = this.parse(input);
+    if (!parsed) {
+      return { output: '未知命令。输入 /help 查看可用命令。' };
     }
-    return Array.from(unique.values());
+
+    try {
+      return await parsed.command.execute(parsed.args, session);
+    } catch (err) {
+      return { output: `命令执行失败: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  listCommands(): Array<{ name: string; aliases: string[]; description: string; args: Command['args']; examples: string[] }> {
+    return Array.from(this.commands.values()).map((c) => ({
+      name: c.name,
+      aliases: c.aliases,
+      description: c.description,
+      args: c.args,
+      examples: c.examples,
+    }));
+  }
+
+  private parseArgs(parts: string[]): ParsedArgs {
+    const positional: string[] = [];
+    const flags: Record<string, string | boolean> = {};
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part.startsWith('--')) {
+        const key = part.slice(2);
+        const next = parts[i + 1];
+        if (next && !next.startsWith('--')) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      } else {
+        positional.push(part);
+      }
+    }
+
+    return { positional, flags };
   }
 }

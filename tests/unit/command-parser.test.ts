@@ -1,50 +1,70 @@
 import { describe, it, expect } from 'vitest';
 import { CommandParser } from '../../src/command/parser.js';
-import { helpCommand, quitCommand, dimensionsCommand } from '../../src/command/handlers/builtin.js';
+import type { Command } from '../../src/command/types.js';
+import type { Session } from '../../src/session/types.js';
+
+function makeSession(): Session {
+  return {
+    id: 'session-1',
+    status: 'created',
+    inputType: 'transcript',
+    inputContent: '',
+    config: { model: 'mock', temperature: 0, maxBudget: 1, preferSkills: true },
+    progress: { total: 0, done: 0, current: 0, phase: '' },
+    state: {},
+    createdAt: '',
+    updatedAt: '',
+    abortController: new AbortController(),
+    contextManager: {} as Session['contextManager'],
+  };
+}
 
 describe('CommandParser', () => {
-  function createParser() {
+  it('detects commands and parses positional + flags', () => {
     const parser = new CommandParser();
-    parser.register(helpCommand);
-    parser.register(quitCommand);
-    parser.register(dimensionsCommand);
-    return parser;
-  }
+    const cmd: Command = {
+      name: 'test',
+      aliases: ['t'],
+      description: '',
+      args: [],
+      examples: [],
+      async execute(args) {
+        return { output: `pos=${args.positional.join(',')} flag=${args.flags.f ?? ''}` };
+      },
+    };
+    parser.register(cmd);
 
-  it('should detect commands by / prefix', () => {
-    const parser = createParser();
-    expect(parser.isCommand('/help')).toBe(true);
+    expect(parser.isCommand('/test')).toBe(true);
     expect(parser.isCommand('hello')).toBe(false);
+
+    const parsed = parser.parse('/test hello --f world')!;
+    expect(parsed.command.name).toBe('test');
+    expect(parsed.args.positional).toEqual(['hello']);
+    expect(parsed.args.flags.f).toBe('world');
   });
 
-  it('should execute /help', async () => {
-    const parser = createParser();
-    const result = await parser.execute('/help', { sessionId: 's1', app: null });
-    expect(result.shouldContinue).toBe(true);
-    expect(result.output).toContain('/help');
+  it('resolves aliases', () => {
+    const parser = new CommandParser();
+    parser.register({
+      name: 'status', aliases: ['s'], description: '', args: [], examples: [],
+      async execute() { return { output: 'ok' }; },
+    });
+    expect(parser.parse('/s')!.command.name).toBe('status');
   });
 
-  it('should execute /quit', async () => {
-    const parser = createParser();
-    const result = await parser.execute('/quit', { sessionId: 's1', app: null });
-    expect(result.shouldContinue).toBe(false);
+  it('returns unknown command message', async () => {
+    const parser = new CommandParser();
+    const r = await parser.execute('/nope', makeSession());
+    expect(r.output).toContain('未知命令');
   });
 
-  it('should resolve aliases', async () => {
-    const parser = createParser();
-    const result = await parser.execute('/q', { sessionId: 's1', app: null });
-    expect(result.shouldContinue).toBe(false);
-  });
-
-  it('should handle unknown commands', async () => {
-    const parser = createParser();
-    const result = await parser.execute('/unknown', { sessionId: 's1', app: null });
-    expect(result.output).toContain('未知命令');
-  });
-
-  it('should execute /dimensions with alias', async () => {
-    const parser = createParser();
-    const result = await parser.execute('/dim', { sessionId: 's1', app: null });
-    expect(result.output).toContain('架构设计');
+  it('executes command with session', async () => {
+    const parser = new CommandParser();
+    parser.register({
+      name: 'status', aliases: [], description: '', args: [], examples: [],
+      async execute(_args, session) { return { output: `Session ${session.id.slice(0, 8)}` }; },
+    });
+    const r = await parser.execute('/status', makeSession());
+    expect(r.output).toContain('Session session');
   });
 });

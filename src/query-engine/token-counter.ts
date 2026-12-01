@@ -23,6 +23,10 @@ export class TokenBudget {
     return this.used;
   }
 
+  get maxTokens(): number {
+    return this.limit;
+  }
+
   get remainingTokens(): number {
     return Math.max(0, this.limit - this.used);
   }

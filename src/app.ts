@@ -24,18 +24,7 @@ import {
 import { SubAgentRuntime } from './sub-agent/index.js';
 import { createDispatchSubAgent } from './tools/builtin/dispatch-sub-agent.js';
 import { setDiagnoseSubAgent } from './tools/builtin/diagnose-answer.js';
-import {
-  CommandParser,
-  helpCommand,
-  statusCommand,
-  dimensionsCommand,
-  quitCommand,
-  resetCommand,
-  clearCommand,
-  modelCommand,
-  scoreCommand,
-  reportCommand,
-} from './command/index.js';
+import { createCommandParser } from './command/index.js';
 
 const SYSTEM_PROMPT = `你是 OfferPilot，一个全链路求职辅导 Agent，专注于 AI Agent / LLM 工程方向。
 
@@ -146,16 +135,7 @@ export function createApp(opts?: AppOptions) {
 
   const dispatcher = new Dispatcher(toolRegistry, hookPipeline);
 
-  const commandParser = new CommandParser();
-  commandParser.register(helpCommand);
-  commandParser.register(statusCommand);
-  commandParser.register(dimensionsCommand);
-  commandParser.register(quitCommand);
-  commandParser.register(resetCommand);
-  commandParser.register(clearCommand);
-  commandParser.register(modelCommand);
-  commandParser.register(scoreCommand);
-  commandParser.register(reportCommand);
+  const commandParser = createCommandParser({ sessionManager, tokenBudget, hookPipeline });
 
   const agent = new AgentLoop({
     queryEngine,

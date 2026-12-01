@@ -50,18 +50,15 @@ program
 
         // Handle slash commands
         if (app.commandParser.isCommand(trimmed)) {
-          const result = await app.commandParser.execute(trimmed, {
-            sessionId: session.id,
-            app,
-          });
+          const result = await app.commandParser.execute(trimmed, session);
           console.log(chalk.dim(result.output));
 
-          if (!result.shouldContinue) {
+          if (result.action === 'exit') {
             rl.close();
             return;
           }
 
-          if (result.metadata?.action === 'reset') {
+          if (result.action === 'new_session') {
             const newSession = app.sessionManager.create();
             Object.assign(session, newSession);
             console.log(chalk.green(`新会话: ${session.id.slice(0, 8)}\n`));
