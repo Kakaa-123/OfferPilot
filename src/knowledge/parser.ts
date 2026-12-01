@@ -15,7 +15,7 @@ export function parseKnowledgeDir(dirPath: string): KnowledgeEntry[] {
   const files = walkMarkdownFiles(dirPath);
 
   for (const file of files) {
-    const content = readFileSync(file, 'utf-8');
+    const content = readFileSync(file, 'utf-8').replace(/\r\n/g, '\n');
     const relPath = relative(dirPath, file);
     const dimension = detectDimension(relPath);
     const questions = extractQuestions(content);

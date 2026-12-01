@@ -2,28 +2,58 @@ import type { LLMProvider, ParsedResponse, QueryParams, StreamEvent } from './ty
 import { ProviderRouter, type ProviderConfig } from './router.js';
 import { StreamCollector } from './stream.js';
 import { withRetry, type RetryOptions } from './retry.js';
+import { ResponseCache } from './cache.js';
+import { TokenBucket } from './rate-limiter.js';
 
 export interface QueryEngineOptions {
   providers: ProviderConfig[];
   defaultProvider?: string;
   retry?: RetryOptions;
+  cache?: ResponseCache<ParsedResponse>;
+  rateLimiter?: TokenBucket;
 }
 
 export class QueryEngine {
   private router = new ProviderRouter();
   private retryOpts: RetryOptions;
+  private cache?: ResponseCache<ParsedResponse>;
+  private rateLimiter?: TokenBucket;
 
   constructor(opts: QueryEngineOptions) {
     for (const config of opts.providers) {
       this.router.register(config);
     }
     this.retryOpts = opts.retry ?? {};
+    this.cache = opts.cache;
+    this.rateLimiter = opts.rateLimiter;
   }
 
   async query(params: QueryParams): Promise<ParsedResponse> {
     const { provider, model } = this.router.resolve(params.model);
 
-    return withRetry(async () => {
+    const cache = this.cache;
+    const cacheKey =
+      cache && params.useCache
+        ? cache.key({
+            model,
+            messages: params.messages,
+            tools: params.tools,
+            systemPrompt: params.systemPrompt,
+            temperature: params.temperature,
+            maxTokens: params.maxTokens,
+          })
+        : undefined;
+
+    if (cacheKey) {
+      const hit = cache!.get(cacheKey);
+      if (hit) return hit;
+    }
+
+    if (this.rateLimiter) {
+      await this.rateLimiter.acquire();
+    }
+
+    const result = await withRetry(async () => {
       const collector = new StreamCollector();
 
       const stream = provider.stream({
@@ -47,6 +77,11 @@ export class QueryEngine {
 
       return collector.result();
     }, this.retryOpts);
+
+    if (cacheKey) {
+      cache!.set(cacheKey, result);
+    }
+    return result;
   }
 
   async *streamRaw(params: QueryParams): AsyncIterable<StreamEvent> {
