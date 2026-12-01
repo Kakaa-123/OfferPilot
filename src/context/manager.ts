@@ -230,6 +230,18 @@ export class ContextManager {
     return [summaryMsg, ...recent];
   }
 
+  /** 汇总当前各层 token 用量，用于可观测。 */
+  getStats(): string {
+    const layers = Object.values(this.layers).filter((l) => !!l && !!l.content);
+    const total = layers.reduce((sum, l) => sum + (l?.tokenCount ?? 0), 0);
+    return `Context: ${total}/${this.maxTokens} tokens · layers: ${layers.map((l) => l.name).join(', ')}`;
+  }
+
+  /** 90% 预警：超过 (maxTokens*0.9) 认为需要压缩。 */
+  needsCompaction(messages: Message[]): boolean {
+    return this.estimateMessagesTokens(messages) > Math.floor(this.maxTokens * 0.9);
+  }
+
   private defaultPriority(name: keyof ContextWindow): number {
     const map: Record<keyof ContextWindow, number> = {
       system: 100,

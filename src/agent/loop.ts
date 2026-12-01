@@ -5,6 +5,7 @@ import type { PermissionGate } from '../permission/gate.js';
 import type { ContextManager } from '../context/manager.js';
 import type { SessionManager } from '../session/manager.js';
 import type { MemoryStore } from '../memory/store.js';
+import { extractPreference } from '../memory/triggers.js';
 import type { HookPipeline } from '../hooks/pipeline.js';
 import { logger } from '../logger.js';
 
@@ -64,11 +65,22 @@ export class AgentLoop {
     log.info('run started', { messageLength: userMessage.length });
     sessionManager.addMessage(sessionId, { role: 'user', content: userMessage });
 
+    // 记忆写入：沉淀当前话题；识别偏好单独持久化（跨轮可召回）
+    memoryStore.add({ sessionId, type: 'context', content: userMessage.slice(0, 300), importance: 2 });
+    const preference = extractPreference(userMessage);
+    if (preference) {
+      memoryStore.add({ sessionId, type: 'preference', content: preference, importance: 4 });
+    }
+
     const memories = memoryStore.query({ sessionId, limit: 5 });
     if (memories.length > 0) {
       const memoryText = memories.map((m) => `- [${m.type}] ${m.content}`).join('\n');
       contextManager.setLayer('memory', `User context:\n${memoryText}`);
     }
+
+    // 分层上下文：immediate=当前任务，session=会话状态
+    contextManager.setLayer('immediate', `当前任务：${userMessage.slice(0, 500)}`);
+    contextManager.setLayer('session', `会话状态：${sessionId.slice(0, 8)}，共 ${session.messages.length} 条消息`);
 
     const systemPrompt = contextManager.buildSystemPrompt();
     let messages = [...session.messages];
@@ -83,7 +95,7 @@ export class AgentLoop {
         break;
       }
 
-      const compressed = contextManager.compress(messages);
+      const compressed = await contextManager.compressAsync(messages);
       if (compressed.level !== 'none') {
         messages = compressed.messages;
         sessionManager.replaceMessages(sessionId, messages);

@@ -10,7 +10,7 @@ export interface HookContext {
   metadata?: Record<string, unknown>;
 }
 
-export type HookAction = 'continue' | 'skip' | 'modify';
+export type HookAction = 'continue' | 'skip' | 'modify' | 'block';
 
 export interface HookResult {
   action: HookAction;
@@ -23,5 +23,6 @@ export interface Hook {
   name: string;
   stage: HookStage;
   priority: number;
+  enabled?: boolean;
   execute: (ctx: HookContext) => Promise<HookResult>;
 }

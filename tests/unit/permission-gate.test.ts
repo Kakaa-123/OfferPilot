@@ -9,9 +9,15 @@ describe('PermissionGate', () => {
     expect(decision.requiresUserConfirm).toBeUndefined();
   });
 
-  it('should require confirmation for critical risk', () => {
+  it('should deny unknown tools by default (default-deny)', () => {
     const gate = new PermissionGate();
     const decision = gate.check('dangerous_tool', 'critical', 'session-1');
+    expect(decision.allowed).toBe(false);
+  });
+
+  it('should require confirmation for medium-risk tools', () => {
+    const gate = new PermissionGate();
+    const decision = gate.check('realtime_interview', 'medium', 'session-1');
     expect(decision.allowed).toBe(true);
     expect(decision.requiresUserConfirm).toBe(true);
   });

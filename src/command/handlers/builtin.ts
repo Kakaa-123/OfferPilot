@@ -72,3 +72,54 @@ export const resetCommand: CommandHandler = {
     };
   },
 };
+
+export const clearCommand: CommandHandler = {
+  name: 'clear',
+  aliases: ['cls'],
+  description: '清空当前会话（同 reset）',
+  async execute() {
+    return { output: '会话已清空', shouldContinue: true, metadata: { action: 'reset' } };
+  },
+};
+
+export const modelCommand: CommandHandler = {
+  name: 'model',
+  aliases: ['m'],
+  description: '查看当前模型',
+  async execute(args) {
+    const current = process.env.OPENAI_MODEL ?? process.env.DEEPSEEK_MODEL ?? 'mock';
+    if (args[0]) {
+      return { output: `当前模型: ${current}。模型在启动时指定（-m 或环境变量），运行期切换暂不支持。`, shouldContinue: true };
+    }
+    return { output: `当前模型: ${current}`, shouldContinue: true };
+  },
+};
+
+export const scoreCommand: CommandHandler = {
+  name: 'score',
+  aliases: ['sc'],
+  description: '查看当前会话进度',
+  async execute(_args, ctx) {
+    const app = ctx.app as { sessionManager: { get(id: string): { messages: unknown[] } | undefined } };
+    const session = app.sessionManager.get(ctx.sessionId);
+    const count = session?.messages.length ?? 0;
+    return { output: `本会话共 ${count} 条消息；逐题得分请用 /report 汇总。`, shouldContinue: true };
+  },
+};
+
+export const reportCommand: CommandHandler = {
+  name: 'report',
+  aliases: ['r'],
+  description: '生成会话报告',
+  async execute(_args, ctx) {
+    const app = ctx.app as {
+      toolRegistry: { execute(name: string, input: unknown, ctx: unknown): Promise<{ success: boolean; output: string }> };
+    };
+    try {
+      const result = await app.toolRegistry.execute('session_report', { sessionId: ctx.sessionId, format: 'detailed' }, { sessionId: ctx.sessionId });
+      return { output: result.output, shouldContinue: true };
+    } catch {
+      return { output: '生成报告失败，请先完成一次诊断。', shouldContinue: true };
+    }
+  },
+};

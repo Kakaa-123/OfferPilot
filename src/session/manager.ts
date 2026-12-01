@@ -146,6 +146,13 @@ export class SessionManager {
     list.push(cp);
     this.checkpoints.set(id, list);
 
+    if (this.db) {
+      this.db.prepare(`
+        INSERT INTO session_checkpoints (id, session_id, message_index, state, metadata, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(cp.id, id, cp.messageIndex, cp.state, JSON.stringify(cp.metadata), Math.floor(cp.createdAt / 1000));
+    }
+
     return cp;
   }
 
@@ -161,6 +168,19 @@ export class SessionManager {
     session.state = cp.state;
     session.metadata = { ...cp.metadata };
     session.updatedAt = Date.now();
+
+    if (this.db) {
+      const tx = this.db.transaction(() => {
+        this.db!.prepare(`
+          DELETE FROM messages WHERE session_id = ? AND id NOT IN (
+            SELECT id FROM messages WHERE session_id = ? ORDER BY id LIMIT ?
+          )
+        `).run(sessionId, sessionId, cp.messageIndex);
+        this.db!.prepare('UPDATE sessions SET state = ?, metadata = ?, updated_at = ? WHERE id = ?')
+          .run(session.state, JSON.stringify(session.metadata), Math.floor(session.updatedAt / 1000), sessionId);
+      });
+      tx();
+    }
   }
 
   listActive(): Session[] {
@@ -219,6 +239,29 @@ export class SessionManager {
       }));
 
       this.sessions.set(session.id, session);
+    }
+
+    const checkpointRows = this.db!.prepare('SELECT * FROM session_checkpoints ORDER BY created_at')
+      .all() as Array<{
+        id: string;
+        session_id: string;
+        message_index: number;
+        state: string;
+        metadata: string | null;
+        created_at: number;
+      }>;
+
+    for (const row of checkpointRows) {
+      const list = this.checkpoints.get(row.session_id) ?? [];
+      list.push({
+        id: row.id,
+        sessionId: row.session_id,
+        createdAt: row.created_at * 1000,
+        messageIndex: row.message_index,
+        state: row.state as SessionState,
+        metadata: row.metadata ? JSON.parse(row.metadata) : { questionsAsked: 0, dimensions: [] },
+      });
+      this.checkpoints.set(row.session_id, list);
     }
   }
 }

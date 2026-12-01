@@ -21,6 +21,10 @@ import {
   dimensionsCommand,
   quitCommand,
   resetCommand,
+  clearCommand,
+  modelCommand,
+  scoreCommand,
+  reportCommand,
 } from './command/index.js';
 
 const SYSTEM_PROMPT = `你是 OfferPilot，一个全链路求职辅导 Agent，专注于 AI Agent / LLM 工程方向。
@@ -122,6 +126,10 @@ export function createApp(opts?: AppOptions) {
   commandParser.register(dimensionsCommand);
   commandParser.register(quitCommand);
   commandParser.register(resetCommand);
+  commandParser.register(clearCommand);
+  commandParser.register(modelCommand);
+  commandParser.register(scoreCommand);
+  commandParser.register(reportCommand);
 
   contextManager.setLayer('system', SYSTEM_PROMPT);
 

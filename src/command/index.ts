@@ -6,4 +6,8 @@ export {
   dimensionsCommand,
   quitCommand,
   resetCommand,
+  clearCommand,
+  modelCommand,
+  scoreCommand,
+  reportCommand,
 } from './handlers/builtin.js';

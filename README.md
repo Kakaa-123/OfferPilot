@@ -1,29 +1,21 @@
 # OfferPilot · Fork
 
-本仓库是 [OfferPilot](https://github.com/ranxi2001/OfferPilot) 的 fork，记录我对 **TypeScript 版（`src/`）** 做的改进。
+本仓库是 [OfferPilot](https://github.com/ranxi2001/OfferPilot) 的 fork，按 zero2Agent 课程「十层 Harness」还原并补齐 TypeScript 版（`src/`）的各层能力。
 
-## 改进了什么
+## 十层还原情况
 
-### 1. 补齐 Query Engine 三件套
-
-- `src/query-engine/cache.ts`：精确匹配缓存（哈希键 + TTL + 容量上限），相同请求不再重复调用模型。
-- `src/query-engine/rate-limiter.ts`：令牌桶限流。
-- `src/query-engine/token-counter.ts`：token 粗估 + 累进预算。
-- `engine.ts` 中**可选接入**缓存与限流（默认关闭，不改变原有行为）。
-
-### 2. 补齐 Skills 层（原代码缺失）
-
-- `src/skills/`：注册表 + 4 个任务级 Skill（文字稿诊断、录音诊断、模拟面试、单题对标），复用现有工具。
-
-### 3. 修复知识库解析 bug
-
-- `src/knowledge/parser.ts` 处理 CRLF 行尾：修复前 36 篇 Markdown 只能解析出 36 条文件级条目，修复后正确解析出 **494 条**知识条目，`search_knowledge` 不再回退到 mock。
-
-### 4. 部署并验证 TS 版服务
-
-- 构建知识库：`npm run build-kb -- --dir knowledge --db data/agent.db`（494 条）。
-- 启动 TS 后端：`npm run serve:legacy`（`DB_PATH=data/agent.db`，端口 `PORT=3002`）。
-- 验证：`/health` 正常、FTS 检索（`RAG` 命中 72 条）、真实模型 SSE 流式输出正常。
+| 层 | 补齐内容 |
+|---|---|
+| Tools | 沿用原作者 14 个工具（STT / 说话人分离 / 语音分析未落地，需外部服务） |
+| Skills | 新增 `src/skills/`：注册表 + 4 个 Skill（文字稿 / 录音 / 模拟面试 / 单题对标） |
+| Query Engine | 新增 cache、rate-limiter、token-counter，并接入 `engine.query` |
+| Context | 新增 config + compressor；接线 immediate / session 层，启用 `compressAsync` |
+| Memory | 新增写入路径（话题 / 偏好）+ triggers，跨轮可召回 |
+| Permission | 默认拒绝 + `DEFAULT_RULES`（14 个工具）+ 风险分级 |
+| Session | checkpoint 持久化到 SQLite + rewind 回滚 |
+| Command | 新增 `/clear` `/model` `/score` `/report`（共 9 个） |
+| Hook | block 语义 + 错误隔离 + enable/disable + result-compress |
+| Sub-agent | 新增 Orchestrator（并行派发 + 汇总） |
 
 ## 快速运行
 
