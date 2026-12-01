@@ -7,13 +7,13 @@ describe('E2E: Agent Flow', () => {
     const session = app.sessionManager.create();
 
     expect(session.id).toBeTruthy();
-    expect(session.state).toBe('idle');
+    expect(session.status).toBe('created');
 
     const result = await app.agent.run(session.id, '你好');
 
     expect(result).toBeTruthy();
     expect(result.length).toBeGreaterThan(0);
-    expect(app.sessionManager.get(session.id)!.state).toBe('active');
+    expect(app.sessionManager.get(session.id)!.status).toBe('completed');
   });
 
   it('should handle tool calls during diagnosis', async () => {

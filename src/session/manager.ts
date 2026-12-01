@@ -1,267 +1,181 @@
+import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
-import type Database from 'better-sqlite3';
-import type { Message } from '../query-engine/types.js';
-import type { Checkpoint, Session, SessionState } from './types.js';
+import { ContextManager } from '../context/manager.js';
+import type { Session, SessionConfig, SessionProgress, SessionState, SessionStatus } from './types.js';
+
+export interface SessionSummary {
+  id: string;
+  status: SessionStatus;
+  inputType: string;
+  progress: SessionProgress;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export class SessionManager {
-  private sessions = new Map<string, Session>();
-  private checkpoints = new Map<string, Checkpoint[]>();
-  private db?: Database.Database;
+  private db: Database.Database;
+  private activeSessions = new Map<string, Session>();
 
-  constructor(db?: Database.Database) {
-    this.db = db;
-    if (db) {
-      this.loadFromDb();
-    }
+  constructor(dbPath: string) {
+    this.db = new Database(dbPath);
+    this.db.pragma('journal_mode = WAL');
+    this.initSchema();
   }
 
-  create(userId?: string): Session {
+  get database(): Database.Database {
+    return this.db;
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        input_type TEXT NOT NULL,
+        input_content TEXT NOT NULL,
+        config TEXT NOT NULL,
+        progress TEXT NOT NULL,
+        state TEXT NOT NULL,
+        messages TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        progress TEXT NOT NULL,
+        state TEXT NOT NULL,
+        messages TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+      CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id);
+    `);
+  }
+
+  create(input?: { type: 'transcript' | 'audio'; content: string }, config?: Partial<SessionConfig>): Session {
     const session: Session = {
       id: randomUUID(),
-      state: 'idle',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      messages: [],
-      metadata: {
-        userId,
-        questionsAsked: 0,
-        dimensions: [],
+      status: 'created',
+      inputType: input?.type ?? 'transcript',
+      inputContent: input?.content ?? '',
+      config: {
+        model: config?.model ?? (process.env.OPENAI_MODEL ?? 'claude-sonnet-4-20250514'),
+        temperature: config?.temperature ?? 0,
+        maxBudget: config?.maxBudget ?? 1.0,
+        preferSkills: config?.preferSkills ?? true,
       },
+      progress: { total: 0, done: 0, current: 0, phase: '初始化' },
+      state: {},
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      abortController: new AbortController(),
+      contextManager: new ContextManager(),
     };
-    this.sessions.set(session.id, session);
 
-    if (this.db) {
-      this.db.prepare(`
-        INSERT INTO sessions (id, state, user_id, metadata, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        session.id,
-        session.state,
-        userId ?? null,
-        JSON.stringify(session.metadata),
-        Math.floor(session.createdAt / 1000),
-        Math.floor(session.updatedAt / 1000),
-      );
-    }
-
+    this.persist(session);
+    this.activeSessions.set(session.id, session);
     return session;
   }
 
-  get(id: string): Session | undefined {
-    return this.sessions.get(id);
+  get(id: string): Session | null {
+    if (this.activeSessions.has(id)) return this.activeSessions.get(id)!;
+    return this.load(id);
   }
 
-  transition(id: string, newState: SessionState): void {
-    const session = this.sessions.get(id);
+  list(opts?: { status?: SessionStatus; limit?: number }): SessionSummary[] {
+    let sql = 'SELECT id, status, input_type, progress, created_at, updated_at FROM sessions';
+    const params: unknown[] = [];
+    if (opts?.status) {
+      sql += ' WHERE status = ?';
+      params.push(opts.status);
+    }
+    sql += ' ORDER BY updated_at DESC';
+    if (opts?.limit) {
+      sql += ' LIMIT ?';
+      params.push(opts.limit);
+    }
+
+    return (this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>).map((row) => ({
+      id: row.id as string,
+      status: row.status as SessionStatus,
+      inputType: row.input_type as string,
+      progress: JSON.parse(row.progress as string),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+    }));
+  }
+
+  updateStatus(id: string, status: SessionStatus): void {
+    const session = this.get(id);
     if (!session) throw new Error(`Session ${id} not found`);
-
-    const valid = this.validTransitions(session.state);
-    if (!valid.includes(newState)) {
-      throw new Error(`Invalid transition: ${session.state} → ${newState}`);
-    }
-
-    session.state = newState;
-    session.updatedAt = Date.now();
-
-    if (this.db) {
-      this.db.prepare('UPDATE sessions SET state = ?, updated_at = ? WHERE id = ?')
-        .run(newState, Math.floor(session.updatedAt / 1000), id);
-    }
+    session.status = status;
+    session.updatedAt = new Date().toISOString();
+    this.persist(session);
   }
 
-  addMessage(id: string, message: Message): void {
-    const session = this.sessions.get(id);
-    if (!session) throw new Error(`Session ${id} not found`);
-
-    session.messages.push(message);
-    session.updatedAt = Date.now();
-
-    if (message.role === 'user') {
-      session.metadata.questionsAsked++;
-    }
-
-    if (this.db) {
-      this.db.prepare(`
-        INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        message.role,
-        message.content ?? null,
-        message.toolCallId ?? null,
-        message.toolCalls ? JSON.stringify(message.toolCalls) : null,
-        Math.floor(Date.now() / 1000),
-      );
-
-      this.db.prepare('UPDATE sessions SET metadata = ?, updated_at = ? WHERE id = ?')
-        .run(JSON.stringify(session.metadata), Math.floor(session.updatedAt / 1000), id);
-    }
+  updateProgress(id: string, done: number, total: number, phase?: string): void {
+    const session = this.get(id);
+    if (!session) return;
+    session.progress = { ...session.progress, done, total, current: done + 1, phase: phase ?? session.progress.phase };
+    session.updatedAt = new Date().toISOString();
+    this.persist(session);
   }
 
-  replaceMessages(id: string, messages: Message[]): void {
-    const session = this.sessions.get(id);
-    if (!session) throw new Error(`Session ${id} not found`);
-
-    session.messages = messages;
-    session.updatedAt = Date.now();
-
-    if (this.db) {
-      const tx = this.db.transaction(() => {
-        this.db!.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
-        const insert = this.db!.prepare(`
-          INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        for (const msg of messages) {
-          insert.run(
-            id,
-            msg.role,
-            msg.content ?? null,
-            msg.toolCallId ?? null,
-            msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
-            Math.floor(Date.now() / 1000),
-          );
-        }
-        this.db!.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?')
-          .run(Math.floor(session.updatedAt / 1000), id);
-      });
-      tx();
-    }
+  updateState(id: string, patch: Partial<SessionState>): void {
+    const session = this.get(id);
+    if (!session) return;
+    session.state = { ...session.state, ...patch };
+    session.updatedAt = new Date().toISOString();
+    this.persist(session);
   }
 
-  checkpoint(id: string): Checkpoint {
-    const session = this.sessions.get(id);
-    if (!session) throw new Error(`Session ${id} not found`);
-
-    const cp: Checkpoint = {
-      id: randomUUID(),
-      sessionId: id,
-      createdAt: Date.now(),
-      messageIndex: session.messages.length,
-      state: session.state,
-      metadata: { ...session.metadata },
-    };
-
-    const list = this.checkpoints.get(id) ?? [];
-    list.push(cp);
-    this.checkpoints.set(id, list);
-
-    if (this.db) {
-      this.db.prepare(`
-        INSERT INTO session_checkpoints (id, session_id, message_index, state, metadata, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(cp.id, id, cp.messageIndex, cp.state, JSON.stringify(cp.metadata), Math.floor(cp.createdAt / 1000));
-    }
-
-    return cp;
+  save(session: Session): void {
+    this.persist(session);
   }
 
-  rewind(sessionId: string, checkpointId: string): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) throw new Error(`Session ${sessionId} not found`);
-
-    const list = this.checkpoints.get(sessionId) ?? [];
-    const cp = list.find((c) => c.id === checkpointId);
-    if (!cp) throw new Error(`Checkpoint ${checkpointId} not found`);
-
-    session.messages = session.messages.slice(0, cp.messageIndex);
-    session.state = cp.state;
-    session.metadata = { ...cp.metadata };
-    session.updatedAt = Date.now();
-
-    if (this.db) {
-      const tx = this.db.transaction(() => {
-        this.db!.prepare(`
-          DELETE FROM messages WHERE session_id = ? AND id NOT IN (
-            SELECT id FROM messages WHERE session_id = ? ORDER BY id LIMIT ?
-          )
-        `).run(sessionId, sessionId, cp.messageIndex);
-        this.db!.prepare('UPDATE sessions SET state = ?, metadata = ?, updated_at = ? WHERE id = ?')
-          .run(session.state, JSON.stringify(session.metadata), Math.floor(session.updatedAt / 1000), sessionId);
-      });
-      tx();
-    }
+  delete(id: string): void {
+    this.activeSessions.delete(id);
+    this.db.prepare('DELETE FROM checkpoints WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
   }
 
-  listActive(): Session[] {
-    return Array.from(this.sessions.values()).filter(
-      (s) => s.state === 'active' || s.state === 'paused',
+  private persist(session: Session): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO sessions (id, status, input_type, input_content, config, progress, state, messages, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      session.id,
+      session.status,
+      session.inputType,
+      session.inputContent,
+      JSON.stringify(session.config),
+      JSON.stringify(session.progress),
+      JSON.stringify(session.state),
+      JSON.stringify([]), // messages 由 ContextManager 管理，这里存空快照
+      session.createdAt,
+      session.updatedAt,
     );
   }
 
-  private validTransitions(current: SessionState): SessionState[] {
-    const map: Record<SessionState, SessionState[]> = {
-      idle: ['active'],
-      active: ['paused', 'completed', 'error'],
-      paused: ['active', 'completed'],
-      completed: [],
-      error: ['active'],
+  private load(id: string): Session | null {
+    const row = this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    return {
+      id: row.id as string,
+      status: row.status as SessionStatus,
+      inputType: row.input_type as 'transcript' | 'audio',
+      inputContent: row.input_content as string,
+      config: JSON.parse(row.config as string),
+      progress: JSON.parse(row.progress as string),
+      state: JSON.parse(row.state as string),
+      createdAt: row.created_at as string,
+      updatedAt: row.updated_at as string,
+      abortController: new AbortController(),
+      contextManager: new ContextManager(),
     };
-    return map[current];
-  }
-
-  private loadFromDb(): void {
-    if (!this.db) return;
-
-    const rows = this.db.prepare('SELECT * FROM sessions').all() as Array<{
-      id: string;
-      state: string;
-      user_id: string | null;
-      metadata: string | null;
-      created_at: number;
-      updated_at: number;
-    }>;
-
-    for (const row of rows) {
-      const metadata = row.metadata ? JSON.parse(row.metadata) : { questionsAsked: 0, dimensions: [] };
-      const session: Session = {
-        id: row.id,
-        state: row.state as SessionState,
-        createdAt: row.created_at * 1000,
-        updatedAt: row.updated_at * 1000,
-        messages: [],
-        metadata: { ...metadata, userId: row.user_id ?? undefined },
-      };
-
-      const msgs = this.db!.prepare('SELECT * FROM messages WHERE session_id = ? ORDER BY id')
-        .all(row.id) as Array<{
-          role: string;
-          content: string | null;
-          tool_call_id: string | null;
-          tool_calls: string | null;
-        }>;
-
-      session.messages = msgs.map((m) => ({
-        role: m.role as Message['role'],
-        content: m.content ?? undefined,
-        toolCallId: m.tool_call_id ?? undefined,
-        toolCalls: m.tool_calls ? JSON.parse(m.tool_calls) : undefined,
-      }));
-
-      this.sessions.set(session.id, session);
-    }
-
-    const checkpointRows = this.db!.prepare('SELECT * FROM session_checkpoints ORDER BY created_at')
-      .all() as Array<{
-        id: string;
-        session_id: string;
-        message_index: number;
-        state: string;
-        metadata: string | null;
-        created_at: number;
-      }>;
-
-    for (const row of checkpointRows) {
-      const list = this.checkpoints.get(row.session_id) ?? [];
-      list.push({
-        id: row.id,
-        sessionId: row.session_id,
-        createdAt: row.created_at * 1000,
-        messageIndex: row.message_index,
-        state: row.state as SessionState,
-        metadata: row.metadata ? JSON.parse(row.metadata) : { questionsAsked: 0, dimensions: [] },
-      });
-      this.checkpoints.set(row.session_id, list);
-    }
   }
 }

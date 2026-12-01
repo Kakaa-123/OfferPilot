@@ -36,14 +36,16 @@ describe('E2E: production server startup', () => {
     expect(sessionRes.status).toBe(200);
 
     const db = new Database(server.dbPath);
+    const sessionsDb = new Database(join(server.tempDir, 'sessions.db'));
     try {
       const knowledge = db.prepare('SELECT COUNT(*) AS count FROM knowledge').get() as { count: number };
-      const sessions = db.prepare('SELECT COUNT(*) AS count FROM sessions').get() as { count: number };
+      const sessions = sessionsDb.prepare('SELECT COUNT(*) AS count FROM sessions').get() as { count: number };
 
       expect(knowledge.count).toBeGreaterThan(0);
       expect(sessions.count).toBe(1);
     } finally {
       db.close();
+      sessionsDb.close();
     }
   }, 15000);
 });

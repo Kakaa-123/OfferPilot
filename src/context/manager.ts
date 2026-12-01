@@ -108,6 +108,11 @@ export class ContextManager {
       `task:${window.layers.task} history:${window.layers.history} recent:${window.layers.recent}`;
   }
 
+  /** 返回最近消息快照（供 checkpoint 等场景读取）。 */
+  getRecentMessages(): Message[] {
+    return [...this.recentMessages];
+  }
+
   /** 清空会话级状态（system prompt 与 config 保留），用于切换会话时重建上下文。 */
   reset(): void {
     this.profileBlock = '';

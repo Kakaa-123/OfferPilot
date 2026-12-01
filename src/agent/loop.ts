@@ -2,8 +2,8 @@ import type { Message, ParsedResponse, QueryParams, TokenUsage, ToolCall } from 
 import type { QueryEngine } from '../query-engine/engine.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { PermissionGate } from '../permission/gate.js';
-import type { ContextManager } from '../context/manager.js';
 import type { SessionManager } from '../session/manager.js';
+import type { CheckpointManager } from '../session/checkpoint.js';
 import type { MemoryRetriever } from '../memory/retriever.js';
 import type { MemoryTriggers } from '../memory/triggers.js';
 import type { HookPipeline } from '../hooks/pipeline.js';
@@ -13,8 +13,9 @@ export interface AgentConfig {
   queryEngine: QueryEngine;
   toolRegistry: ToolRegistry;
   permissionGate: PermissionGate;
-  contextManager: ContextManager;
   sessionManager: SessionManager;
+  systemPrompt?: string;
+  checkpointManager?: CheckpointManager;
   memoryRetriever?: MemoryRetriever;
   memoryTriggers?: MemoryTriggers;
   hookPipeline?: HookPipeline;
@@ -51,7 +52,7 @@ export class AgentLoop {
   }
 
   async run(sessionId: string, userMessage: string): Promise<string> {
-    const { queryEngine, toolRegistry, contextManager, sessionManager, memoryRetriever } = this.config;
+    const { queryEngine, toolRegistry, sessionManager, memoryRetriever, checkpointManager } = this.config;
     const abortSignal = this.config.abortSignal;
 
     const log = logger.child({ sessionId, component: 'AgentLoop' });
@@ -59,27 +60,23 @@ export class AgentLoop {
     const session = sessionManager.get(sessionId);
     if (!session) throw new Error(`Session ${sessionId} not found`);
 
-    if (session.state === 'idle') {
-      sessionManager.transition(sessionId, 'active');
+    sessionManager.updateStatus(sessionId, 'processing');
+
+    const cm = session.contextManager;
+    if (this.config.systemPrompt) {
+      cm.setSystemPrompt(this.config.systemPrompt);
     }
 
     log.info('run started', { messageLength: userMessage.length });
-    sessionManager.addMessage(sessionId, { role: 'user', content: userMessage });
-
-    // 重建上下文：先清空，再按会话历史回放
-    contextManager.reset();
-    for (const msg of session.messages) {
-      contextManager.addMessage(msg);
-    }
 
     // 召回记忆注入 Context
     if (memoryRetriever) {
       const memories = memoryRetriever.retrieveForDiagnosis(userMessage);
       const profileText = memoryRetriever.formatForContext(memories);
-      if (profileText) {
-        contextManager.setProfile(profileText);
-      }
+      if (profileText) cm.setProfile(profileText);
     }
+
+    cm.addMessage({ role: 'user', content: userMessage });
 
     let finalText = '';
 
@@ -92,7 +89,7 @@ export class AgentLoop {
         break;
       }
 
-      const window = contextManager.build();
+      const window = cm.build();
 
       const params: QueryParams = {
         model: this.config.defaultModel,
@@ -109,45 +106,38 @@ export class AgentLoop {
 
       if (response.type === 'text') {
         finalText = response.content ?? '';
-        contextManager.addMessage({ role: 'assistant', content: finalText });
-        sessionManager.addMessage(sessionId, { role: 'assistant', content: finalText });
+        cm.addMessage({ role: 'assistant', content: finalText });
         break;
       }
 
       if (response.type === 'tool_use' && response.toolCalls) {
-        const assistantMsg: Message = {
-          role: 'assistant',
-          content: response.content,
-          toolCalls: response.toolCalls,
-        };
-        contextManager.addMessage(assistantMsg);
-        sessionManager.addMessage(sessionId, assistantMsg);
+        cm.addMessage({ role: 'assistant', content: response.content, toolCalls: response.toolCalls });
 
         const toolResults = await Promise.all(
           response.toolCalls.map((toolCall) => this.executeTool(toolCall, sessionId)),
         );
 
         for (let j = 0; j < response.toolCalls.length; j++) {
-          contextManager.addToolResult(response.toolCalls[j].id, toolResults[j].output);
-          sessionManager.addMessage(sessionId, {
-            role: 'tool',
-            toolCallId: response.toolCalls[j].id,
-            content: toolResults[j].output,
-            isError: toolResults[j].isError,
-          });
+          cm.addToolResult(response.toolCalls[j].id, toolResults[j].output);
         }
       }
 
       // 检查是否需要压缩
-      await contextManager.autoCompact(queryEngine);
+      await cm.autoCompact(queryEngine);
     }
 
     if (!finalText) {
       finalText = '抱歉，我在处理您的请求时达到了最大迭代次数，未能生成完整回复。请尝试简化问题或重新提问。';
-      contextManager.addMessage({ role: 'assistant', content: finalText });
-      sessionManager.addMessage(sessionId, { role: 'assistant', content: finalText });
+      cm.addMessage({ role: 'assistant', content: finalText });
       log.warn('max iterations reached', { iterations: this.usage.iterations });
     }
+
+    // 检查点：每 N 题保存一次（由诊断流程驱动 progress）
+    if (checkpointManager && checkpointManager.shouldCheckpoint(session)) {
+      checkpointManager.create(session, cm.getRecentMessages());
+    }
+
+    sessionManager.updateStatus(sessionId, 'completed');
 
     log.info('run completed', { iterations: this.usage.iterations, totalTokens: this.usage.totalTokens });
     return finalText;

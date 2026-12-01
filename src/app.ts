@@ -3,11 +3,9 @@ import { ClaudeProvider } from './query-engine/providers/claude.js';
 import { OpenAIProvider } from './query-engine/providers/openai.js';
 import { DeepSeekProvider } from './query-engine/providers/deepseek.js';
 import { MockProvider } from './query-engine/providers/mock.js';
-import type Database from 'better-sqlite3';
 import { createToolRegistry } from './tools/index.js';
 import { PermissionGate } from './permission/index.js';
-import { ContextManager } from './context/index.js';
-import { SessionManager } from './session/index.js';
+import { SessionManager, CheckpointManager, SessionRestorer } from './session/index.js';
 import { MemoryStore, MemoryRetriever, MemoryTriggers } from './memory/index.js';
 import { AgentLoop } from './agent/index.js';
 import { HookPipeline, inputSanitizerHook, tokenCounterHook } from './hooks/index.js';
@@ -70,8 +68,8 @@ const SYSTEM_PROMPT = `你是 OfferPilot，一个全链路求职辅导 Agent，�
 
 export interface AppOptions {
   model?: string;
-  db?: Database.Database;
   sessionManager?: SessionManager;
+  sessionDbPath?: string;
   memoryStore?: MemoryStore;
   memoryDbPath?: string;
   onTextDelta?: (text: string) => void;
@@ -97,11 +95,12 @@ export function createApp(opts?: AppOptions) {
 
   const toolRegistry = createToolRegistry();
   const permissionGate = new PermissionGate();
-  const contextManager = new ContextManager();
-  const sessionManager = opts?.sessionManager ?? new SessionManager(opts?.db);
+  const sessionManager = opts?.sessionManager ?? new SessionManager(opts?.sessionDbPath ?? 'data/sessions.db');
   const memoryStore = opts?.memoryStore ?? new MemoryStore(opts?.memoryDbPath ?? 'data/memory.db');
   const memoryRetriever = new MemoryRetriever(memoryStore);
   const memoryTriggers = new MemoryTriggers(memoryStore);
+  const checkpointManager = new CheckpointManager(sessionManager.database, 5);
+  const restorer = new SessionRestorer(sessionManager, checkpointManager);
 
   const subAgentRuntime = new SubAgentRuntime(queryEngine, {
     maxConcurrency: 3,
@@ -134,14 +133,13 @@ export function createApp(opts?: AppOptions) {
   commandParser.register(scoreCommand);
   commandParser.register(reportCommand);
 
-  contextManager.setSystemPrompt(SYSTEM_PROMPT);
-
   const agent = new AgentLoop({
     queryEngine,
     toolRegistry,
     permissionGate,
-    contextManager,
     sessionManager,
+    systemPrompt: SYSTEM_PROMPT,
+    checkpointManager,
     memoryRetriever,
     memoryTriggers,
     hookPipeline,
@@ -153,7 +151,7 @@ export function createApp(opts?: AppOptions) {
     abortSignal: opts?.abortSignal,
   });
 
-  return { agent, sessionManager, queryEngine, toolRegistry, memoryStore, commandParser, hookPipeline, subAgentRuntime };
+  return { agent, sessionManager, checkpointManager, restorer, queryEngine, toolRegistry, memoryStore, memoryRetriever, memoryTriggers, commandParser, hookPipeline, subAgentRuntime };
 }
 
 function buildProviders() {

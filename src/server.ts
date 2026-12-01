@@ -6,12 +6,13 @@ import { createApp } from './app.js';
 import { openDatabase, initSchema } from './db/index.js';
 import { KnowledgeSearch, parseKnowledgeDir } from './knowledge/index.js';
 import { transcribeAudio, synthesizeSpeech } from './realtime/mimo-audio.js';
-import { resolve } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
 import { logger } from './logger.js';
 
 const PORT = parseInt(process.env.PORT ?? '3001', 10);
 const API_KEY = process.env.OFFERPILOT_API_KEY;
 const DB_PATH = resolve(process.env.DB_PATH ?? 'data/agent.db');
+const SESSION_DB_PATH = resolve(process.env.SESSION_DB_PATH ?? join(dirname(DB_PATH), 'sessions.db'));
 const KNOWLEDGE_DIR = resolve(process.env.KNOWLEDGE_DIR ?? 'knowledge');
 const HEARTBEAT_INTERVAL = 15000;
 const AUTH_REQUIRED = process.env.NODE_ENV === 'production' || process.env.OFFERPILOT_REQUIRE_AUTH === 'true';
@@ -154,7 +155,7 @@ const db = openDatabase(DB_PATH);
 initSchema(db);
 seedKnowledgeIfNeeded();
 
-const sharedApp = createApp({ db });
+const sharedApp = createApp({ sessionDbPath: SESSION_DB_PATH });
 const { sessionManager, memoryStore } = sharedApp;
 
 function seedKnowledgeIfNeeded(): void {
@@ -242,7 +243,6 @@ const server = createServer(async (req, res) => {
 
     try {
       const app = createApp({
-        db,
         model: body.model,
         sessionManager,
         memoryStore,
