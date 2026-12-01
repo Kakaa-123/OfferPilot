@@ -2,12 +2,16 @@ export interface KnowledgeEntry {
   id: string;
   title: string;
   dimension: string;
+  dimensionLabel?: string;
   content: string;
   sourceFile?: string;
   question?: string;
   expertAnswer?: string;
   noviceAnswer?: string;
+  source?: string;
+  gapAnalysis?: string;
   tags?: string[];
+  keywords?: string[];
 }
 
 export interface SearchResult {
