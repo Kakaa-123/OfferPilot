@@ -1,18 +1,24 @@
+export type MemoryType = 'user_profile' | 'diagnosis_summary' | 'weak_point' | 'preference';
+
 export interface MemoryEntry {
   id: string;
-  sessionId: string;
-  type: 'fact' | 'preference' | 'weakness' | 'strength' | 'context';
-  content: string;
-  importance: number;
-  createdAt: number;
-  lastAccessedAt: number;
+  type: MemoryType;
+  key: string;        // 语义标识符
+  value: unknown;     // 结构化数据
+  confidence: number; // 0-1，多次验证后提升
+  createdAt: string;
+  updatedAt: string;
+  expiresAt?: string; // 短期记忆有过期
   accessCount: number;
 }
 
-export interface MemoryQuery {
-  sessionId?: string;
-  type?: MemoryEntry['type'];
-  query?: string;
-  limit?: number;
-  minImportance?: number;
+export interface UserProfile {
+  targetRole?: string;
+  techStack?: string[];
+  experience?: string;
+  weakDimensions?: string[];
+  strongDimensions?: string[];
+  lastDiagnosisScore?: number;
+  totalDiagnoses?: number;
+  scoreHistory?: Array<{ date: string; score: number }>;
 }

@@ -2,45 +2,41 @@ import { describe, it, expect } from 'vitest';
 import { ContextManager } from '../../src/context/manager.js';
 
 describe('ContextManager', () => {
-  it('should build system prompt from layers by priority', () => {
+  it('builds system block with system/profile/task layers', () => {
     const mgr = new ContextManager();
-    mgr.setLayer('system', 'You are an agent');
-    mgr.setLayer('knowledge', 'Relevant docs here');
-    mgr.setLayer('immediate', 'Current task context');
+    mgr.setSystemPrompt('你是面试诊断助手');
+    mgr.setProfile('目标岗位: AI 工程师');
+    mgr.setTaskContext('请诊断这道题');
 
-    const prompt = mgr.buildSystemPrompt();
-    expect(prompt).toContain('You are an agent');
-    expect(prompt).toContain('Relevant docs here');
-    expect(prompt).toContain('Current task context');
+    const window = mgr.build();
+    expect(window.systemPrompt).toContain('你是面试诊断助手');
+    expect(window.systemPrompt).toContain('目标岗位: AI 工程师');
 
-    // system (100) > immediate (90) > knowledge (80)
-    const parts = prompt.split('\n\n');
-    expect(parts[0]).toBe('You are an agent');
-    expect(parts[1]).toBe('Current task context');
-    expect(parts[2]).toBe('Relevant docs here');
+    // 任务上下文作为第一条 user 消息注入
+    expect(window.messages[0].role).toBe('user');
+    expect(window.messages[0].content).toBe('请诊断这道题');
   });
 
-  it('should not compress when under limit', () => {
-    const mgr = new ContextManager(100000);
-    const messages = [
-      { role: 'user' as const, content: 'short message' },
-      { role: 'assistant' as const, content: 'short reply' },
-    ];
-
-    const result = mgr.compress(messages);
-    expect(result.level).toBe('none');
-    expect(result.messages).toEqual(messages);
+  it('does not need compaction when under limit', () => {
+    const mgr = new ContextManager({ maxTotalTokens: 16000 });
+    mgr.addMessage({ role: 'user', content: '简短问题' });
+    expect(mgr.needsCompaction()).toBe(false);
   });
 
-  it('should compress long conversations', () => {
-    const mgr = new ContextManager(500);
-    const messages = Array.from({ length: 20 }, (_, i) => ({
-      role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
-      content: 'x'.repeat(200),
-    }));
+  it('needs compaction when over threshold', () => {
+    const mgr = new ContextManager({ maxTotalTokens: 2000, recentBudget: 3000, outputReserve: 500 });
+    for (let i = 0; i < 200; i++) {
+      mgr.addMessage({
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: 'x'.repeat(200),
+      });
+    }
+    expect(mgr.needsCompaction()).toBe(true);
+  });
 
-    const result = mgr.compress(messages);
-    expect(result.level).not.toBe('none');
-    expect(result.messages.length).toBeLessThan(messages.length);
+  it('getStats returns token summary', () => {
+    const mgr = new ContextManager();
+    mgr.setSystemPrompt('system');
+    expect(mgr.getStats()).toContain('Context:');
   });
 });

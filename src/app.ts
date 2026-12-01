@@ -8,7 +8,7 @@ import { createToolRegistry } from './tools/index.js';
 import { PermissionGate } from './permission/index.js';
 import { ContextManager } from './context/index.js';
 import { SessionManager } from './session/index.js';
-import { MemoryStore } from './memory/index.js';
+import { MemoryStore, MemoryRetriever, MemoryTriggers } from './memory/index.js';
 import { AgentLoop } from './agent/index.js';
 import { HookPipeline, inputSanitizerHook, tokenCounterHook } from './hooks/index.js';
 import { SubAgentRuntime } from './sub-agent/index.js';
@@ -73,6 +73,7 @@ export interface AppOptions {
   db?: Database.Database;
   sessionManager?: SessionManager;
   memoryStore?: MemoryStore;
+  memoryDbPath?: string;
   onTextDelta?: (text: string) => void;
   onThinkingDelta?: (text: string) => void;
   onToolCall?: (name: string, input: Record<string, unknown>) => void;
@@ -96,9 +97,11 @@ export function createApp(opts?: AppOptions) {
 
   const toolRegistry = createToolRegistry();
   const permissionGate = new PermissionGate();
-  const contextManager = new ContextManager({ queryEngine });
+  const contextManager = new ContextManager();
   const sessionManager = opts?.sessionManager ?? new SessionManager(opts?.db);
-  const memoryStore = opts?.memoryStore ?? new MemoryStore(opts?.db);
+  const memoryStore = opts?.memoryStore ?? new MemoryStore(opts?.memoryDbPath ?? 'data/memory.db');
+  const memoryRetriever = new MemoryRetriever(memoryStore);
+  const memoryTriggers = new MemoryTriggers(memoryStore);
 
   const subAgentRuntime = new SubAgentRuntime(queryEngine, {
     maxConcurrency: 3,
@@ -131,7 +134,7 @@ export function createApp(opts?: AppOptions) {
   commandParser.register(scoreCommand);
   commandParser.register(reportCommand);
 
-  contextManager.setLayer('system', SYSTEM_PROMPT);
+  contextManager.setSystemPrompt(SYSTEM_PROMPT);
 
   const agent = new AgentLoop({
     queryEngine,
@@ -139,7 +142,8 @@ export function createApp(opts?: AppOptions) {
     permissionGate,
     contextManager,
     sessionManager,
-    memoryStore,
+    memoryRetriever,
+    memoryTriggers,
     hookPipeline,
     defaultModel: opts?.model,
     onTextDelta: opts?.onTextDelta,

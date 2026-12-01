@@ -1,2 +1,4 @@
 export { MemoryStore } from './store.js';
-export type { MemoryEntry, MemoryQuery } from './types.js';
+export { MemoryRetriever, type RetrievedMemories } from './retriever.js';
+export { MemoryTriggers, type DiagnosisReport, type ContentDiagnosis } from './triggers.js';
+export type { MemoryEntry, MemoryType, UserProfile } from './types.js';

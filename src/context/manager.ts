@@ -1,263 +1,165 @@
+import type { ContextConfig, ContextWindow } from './types.js';
+import { DEFAULT_CONTEXT_CONFIG } from './types.js';
+import { Compressor } from './compressor.js';
+import { TokenBudget } from './budget.js';
 import type { Message } from '../query-engine/types.js';
 import type { QueryEngine } from '../query-engine/engine.js';
-import type { CompressionLevel, CompressionResult, ContextLayer, ContextWindow } from './types.js';
-
-const DEFAULT_MAX_TOKENS = 100000;
 
 export class ContextManager {
-  private maxTokens: number;
-  private layers: Partial<ContextWindow> = {};
-  private queryEngine?: QueryEngine;
-  private summaryModel?: string;
+  private config: ContextConfig;
+  private compressor: Compressor;
+  private budget: TokenBudget;
 
-  constructor(opts?: number | { maxTokens?: number; queryEngine?: QueryEngine; summaryModel?: string }) {
-    if (typeof opts === 'number') {
-      this.maxTokens = opts;
-    } else {
-      this.maxTokens = opts?.maxTokens ?? DEFAULT_MAX_TOKENS;
-      this.queryEngine = opts?.queryEngine;
-      this.summaryModel = opts?.summaryModel;
+  private systemPrompt = '';
+  private profileBlock = '';
+  private taskBlock = '';
+  private historySummary = '';
+  private recentMessages: Message[] = [];
+  private allMessages: Message[] = [];
+
+  constructor(config: Partial<ContextConfig> = {}) {
+    this.config = { ...DEFAULT_CONTEXT_CONFIG, ...config };
+    this.compressor = new Compressor();
+    this.budget = new TokenBudget(this.config);
+  }
+
+  setSystemPrompt(prompt: string): void {
+    this.systemPrompt = this.compressor.truncate(prompt, this.config.systemPromptBudget);
+  }
+
+  setProfile(profile: string): void {
+    this.profileBlock = this.compressor.truncate(profile, this.config.profileBudget);
+  }
+
+  setTaskContext(context: string): void {
+    this.taskBlock = this.compressor.truncate(context, this.config.taskBudget);
+  }
+
+  addMessage(message: Message): void {
+    this.allMessages.push(message);
+    this.recentMessages.push(message);
+
+    // 滑动窗口：只保留最近 N 条，被踢出的进入历史摘要队列
+    while (this.countTokens(this.recentMessages) > this.config.recentBudget) {
+      const evicted = this.recentMessages.shift()!;
+      this.appendToHistory(evicted);
     }
   }
 
-  setLayer(name: keyof ContextWindow, content: string, priority?: number): void {
-    this.layers[name] = {
-      name,
-      priority: priority ?? this.defaultPriority(name),
-      content,
-      tokenCount: this.estimateTokens(content),
-    };
+  addToolResult(toolCallId: string, result: string): void {
+    // 工具输出可能很长，先压缩再加入
+    const compressed = this.compressor.compressToolOutput(result, 1000);
+    this.addMessage({ role: 'tool', toolCallId, content: compressed });
   }
 
-  buildSystemPrompt(): string {
-    const sorted = Object.values(this.layers)
-      .filter((l): l is ContextLayer => !!l && !!l.content)
-      .sort((a, b) => b.priority - a.priority);
-
-    return sorted.map((l) => l.content).join('\n\n');
-  }
-
-  compress(messages: Message[], targetTokens?: number): CompressionResult {
-    const target = targetTokens ?? Math.floor(this.maxTokens * 0.6);
-    const originalTokens = this.estimateMessagesTokens(messages);
-
-    if (originalTokens <= target) {
-      return { messages, level: 'none', originalTokens, compressedTokens: originalTokens };
-    }
-
-    const ratio = originalTokens / target;
-
-    if (ratio < 2) {
-      const compressed = this.summarizeOlderMessages(messages);
-      return {
-        messages: compressed,
-        level: 'summary',
-        originalTokens,
-        compressedTokens: this.estimateMessagesTokens(compressed),
-      };
-    }
-
-    const compressed = this.aggressiveCompress(messages);
-    return {
-      messages: compressed,
-      level: 'aggressive',
-      originalTokens,
-      compressedTokens: this.estimateMessagesTokens(compressed),
-    };
-  }
-
-  async compressAsync(messages: Message[], targetTokens?: number): Promise<CompressionResult> {
-    const target = targetTokens ?? Math.floor(this.maxTokens * 0.6);
-    const originalTokens = this.estimateMessagesTokens(messages);
-
-    if (originalTokens <= target) {
-      return { messages, level: 'none', originalTokens, compressedTokens: originalTokens };
-    }
-
-    const ratio = originalTokens / target;
-
-    if (ratio < 2) {
-      const compressed = await this.llmSummarize(messages);
-      return {
-        messages: compressed,
-        level: 'summary',
-        originalTokens,
-        compressedTokens: this.estimateMessagesTokens(compressed),
-      };
-    }
-
-    const compressed = await this.llmSummarize(messages, true);
-    return {
-      messages: compressed,
-      level: 'aggressive',
-      originalTokens,
-      compressedTokens: this.estimateMessagesTokens(compressed),
-    };
-  }
-
-  private async llmSummarize(messages: Message[], aggressive = false): Promise<Message[]> {
-    const keepRecent = aggressive ? 4 : Math.max(6, Math.floor(messages.length * 0.4));
-    const older = messages.slice(0, -keepRecent);
-    const recent = messages.slice(-keepRecent);
-
-    if (older.length === 0) return messages;
-
-    if (!this.queryEngine) {
-      return this.summarizeOlderMessages(messages);
-    }
-
-    const conversationText = older
-      .filter((m) => m.content)
-      .map((m) => `[${m.role}]: ${m.content}`)
-      .join('\n');
-
-    const prompt = aggressive
-      ? `以下是一段对话历史，请提取关键实体、决策和结论，用3-5个要点总结（中文）：\n\n${conversationText}`
-      : `以下是一段对话历史，请保留关键信息和上下文，用简洁的摘要概括（中文），保留重要的技术细节和用户偏好：\n\n${conversationText}`;
-
-    try {
-      const response = await this.queryEngine.query({
-        model: this.summaryModel,
-        messages: [{ role: 'user', content: prompt }],
-        systemPrompt: '你是一个对话摘要助手。只输出摘要内容，不加额外说明。',
-        maxTokens: 512,
-      });
-
-      const summaryMsg: Message = {
-        role: 'user',
-        content: `[对话历史摘要]\n${response.content ?? ''}`,
-      };
-
-      return [summaryMsg, ...recent];
-    } catch {
-      return this.summarizeOlderMessages(messages);
-    }
-  }
-
-  private summarizeOlderMessages(messages: Message[]): Message[] {
-    const keepRecent = Math.max(6, Math.floor(messages.length * 0.4));
-    const older = messages.slice(0, -keepRecent);
-    const recent = messages.slice(-keepRecent);
-
-    if (older.length === 0) return messages;
-
-    const entities = this.extractKeyEntities(older);
-    const summaryParts: string[] = [];
-
-    if (entities.topics.length > 0) {
-      summaryParts.push(`讨论主题: ${entities.topics.join(', ')}`);
-    }
-    if (entities.decisions.length > 0) {
-      summaryParts.push(`关键决策: ${entities.decisions.join('; ')}`);
-    }
-    if (entities.userPreferences.length > 0) {
-      summaryParts.push(`用户偏好: ${entities.userPreferences.join('; ')}`);
-    }
-
-    const lastExchanges = older.slice(-4)
-      .filter((m) => m.content)
-      .map((m) => `[${m.role}]: ${m.content!.slice(0, 150)}`)
-      .join('\n');
-
-    if (lastExchanges) {
-      summaryParts.push(`最近交流:\n${lastExchanges}`);
-    }
-
-    const summaryMsg: Message = {
-      role: 'user',
-      content: `[对话历史摘要]\n${summaryParts.join('\n')}`,
-    };
-
-    return [summaryMsg, ...recent];
-  }
-
-  private extractKeyEntities(messages: Message[]): {
-    topics: string[];
-    decisions: string[];
-    userPreferences: string[];
-  } {
-    const topics = new Set<string>();
-    const decisions: string[] = [];
-    const userPreferences: string[] = [];
-
-    for (const msg of messages) {
-      if (!msg.content) continue;
-      const content = msg.content;
-
-      if (msg.role === 'user') {
-        const firstLine = content.split('\n')[0].slice(0, 60);
-        if (firstLine.length > 5) topics.add(firstLine);
-      }
-
-      if (content.includes('决定') || content.includes('选择') || content.includes('确认')) {
-        const sentence = content.split(/[。\n]/).find(
-          (s) => s.includes('决定') || s.includes('选择') || s.includes('确认')
-        );
-        if (sentence && sentence.length < 100) decisions.push(sentence.trim());
-      }
-
-      if (msg.role === 'user' && (content.includes('我想') || content.includes('我要') || content.includes('我希望'))) {
-        const sentence = content.split(/[。\n]/).find(
-          (s) => s.includes('我想') || s.includes('我要') || s.includes('我希望')
-        );
-        if (sentence && sentence.length < 80) userPreferences.push(sentence.trim());
-      }
-    }
+  build(): ContextWindow {
+    const fullSystem = this.buildSystemBlock();
+    const messages = this.buildMessages();
+    const tokenCount = this.countTokens(messages) + this.estimateTokens(fullSystem);
 
     return {
-      topics: [...topics].slice(0, 5),
-      decisions: decisions.slice(0, 3),
-      userPreferences: userPreferences.slice(0, 3),
+      systemPrompt: fullSystem,
+      messages,
+      tokenCount,
+      layers: {
+        system: this.estimateTokens(this.systemPrompt),
+        profile: this.estimateTokens(this.profileBlock),
+        task: this.estimateTokens(this.taskBlock),
+        history: this.estimateTokens(this.historySummary),
+        recent: this.countTokens(this.recentMessages),
+      },
     };
   }
 
-  private aggressiveCompress(messages: Message[]): Message[] {
-    const keepRecent = 4;
-    const older = messages.slice(0, -keepRecent);
-    const recent = messages.slice(-keepRecent);
-
-    const entities = this.extractKeyEntities(older);
-    const parts: string[] = [];
-
-    if (entities.topics.length > 0) parts.push(`主题: ${entities.topics.join(', ')}`);
-    if (entities.decisions.length > 0) parts.push(`决策: ${entities.decisions.join('; ')}`);
-
-    const summaryMsg: Message = {
-      role: 'user',
-      content: `[对话上下文: ${parts.join(' | ') || '无关键实体'}]`,
-    };
-
-    return [summaryMsg, ...recent];
+  needsCompaction(): boolean {
+    const current = this.build().tokenCount;
+    const threshold = this.config.maxTotalTokens - this.config.outputReserve;
+    return current > threshold * 0.9; // 90% 时预警
   }
 
-  /** 汇总当前各层 token 用量，用于可观测。 */
+  async autoCompact(queryEngine: QueryEngine): Promise<void> {
+    if (!this.needsCompaction()) return;
+
+    // Level 1: 压缩工具输出
+    this.compressRecentToolOutputs();
+
+    if (this.needsCompaction()) {
+      // Level 2: 压缩历史为摘要
+      this.historySummary = await this.compressor.summarizeHistory(
+        this.historySummary,
+        this.recentMessages.slice(0, -3), // 保留最近 3 条不压缩
+        queryEngine,
+      );
+      this.recentMessages = this.recentMessages.slice(-3);
+    }
+
+    if (this.needsCompaction()) {
+      // Level 3: 激进压缩——任务上下文也压缩
+      this.taskBlock = await this.compressor.summarize(this.taskBlock, queryEngine, 1000);
+    }
+  }
+
   getStats(): string {
-    const layers = Object.values(this.layers).filter((l) => !!l && !!l.content);
-    const total = layers.reduce((sum, l) => sum + (l?.tokenCount ?? 0), 0);
-    return `Context: ${total}/${this.maxTokens} tokens · layers: ${layers.map((l) => l.name).join(', ')}`;
+    const window = this.build();
+    const used = window.tokenCount;
+    const max = this.config.maxTotalTokens;
+    return `Context: ${used}/${max} tokens (${Math.round((used / max) * 100)}%) | ` +
+      `system:${window.layers.system} profile:${window.layers.profile} ` +
+      `task:${window.layers.task} history:${window.layers.history} recent:${window.layers.recent}`;
   }
 
-  /** 90% 预警：超过 (maxTokens*0.9) 认为需要压缩。 */
-  needsCompaction(messages: Message[]): boolean {
-    return this.estimateMessagesTokens(messages) > Math.floor(this.maxTokens * 0.9);
+  /** 清空会话级状态（system prompt 与 config 保留），用于切换会话时重建上下文。 */
+  reset(): void {
+    this.profileBlock = '';
+    this.taskBlock = '';
+    this.historySummary = '';
+    this.recentMessages = [];
+    this.allMessages = [];
+    this.budget.reset();
   }
 
-  private defaultPriority(name: keyof ContextWindow): number {
-    const map: Record<keyof ContextWindow, number> = {
-      system: 100,
-      knowledge: 80,
-      memory: 60,
-      session: 40,
-      immediate: 90,
-    };
-    return map[name];
+  private buildSystemBlock(): string {
+    const parts: string[] = [this.systemPrompt];
+    if (this.profileBlock) parts.push(`\n## 用户背景\n${this.profileBlock}`);
+    if (this.historySummary) parts.push(`\n## 已完成诊断摘要\n${this.historySummary}`);
+    return parts.join('\n');
+  }
+
+  private buildMessages(): Message[] {
+    const messages: Message[] = [];
+
+    // 任务上下文作为第一条 user 消息注入
+    if (this.taskBlock) {
+      messages.push({ role: 'user', content: this.taskBlock });
+      messages.push({ role: 'assistant', content: '好的，我已了解当前任务上下文。请继续。' });
+    }
+
+    messages.push(...this.recentMessages);
+    return messages;
+  }
+
+  private appendToHistory(message: Message): void {
+    if (message.role === 'assistant' && message.content) {
+      this.historySummary += `\n- ${message.content.slice(0, 100)}`;
+    }
+  }
+
+  private compressRecentToolOutputs(): void {
+    this.recentMessages = this.recentMessages.map((msg) => {
+      if (msg.role === 'tool' && msg.content && msg.content.length > 500) {
+        return { ...msg, content: this.compressor.compressToolOutput(msg.content, 500) };
+      }
+      return msg;
+    });
+  }
+
+  private countTokens(messages: Message[]): number {
+    return messages.reduce((sum, m) => sum + this.estimateTokens(m.content ?? ''), 0);
   }
 
   private estimateTokens(text: string): number {
-    return Math.ceil(text.length / 3.5);
-  }
-
-  private estimateMessagesTokens(messages: Message[]): number {
-    return messages.reduce((sum, m) => sum + this.estimateTokens(m.content ?? ''), 0);
+    const cjk = (text.match(/[\u4e00-\u9fff]/g) || []).length;
+    const ascii = text.length - cjk;
+    return Math.ceil(cjk * 1.5 + ascii * 0.25);
   }
 }
