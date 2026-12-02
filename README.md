@@ -4,6 +4,26 @@
 
 ## 改动记录（按 commit，最新在上）
 
+### `59a388a` feat(ts): local MiniLM embedding + knowledge hybrid search + memory vector recall
+
+- `knowledge/local-embedding.ts`：新增 `LocalEmbeddingProvider`（`@huggingface/transformers` 本地跑 `Xenova/all-MiniLM-L6-v2`，384 维，走 `hf-mirror.com` 镜像，进程内单例）。
+- `knowledge/index.ts` + `index.ts`：`embed` 命令加 `--local`，无需 API key 本地生成向量。
+- `tools/builtin/search-knowledge.ts`：检索切到 `searchAsync` 混合检索（FTS + 语义向量），模型不可用时退回纯 FTS。
+- `memory/store.ts`：`memories` 加 `embedding` 列 + `setEmbedding` / `getEmbedded`（含旧库 `ALTER TABLE` 迁移）。
+- `memory/retriever.ts`：`retrieveForDiagnosisAsync` 用余弦相似度做向量召回，取代 LIKE。
+- `memory/triggers.ts`：写入记忆时同步生成向量。
+- `agent/loop.ts` / `app.ts` / `hooks/post-tool/memory-trigger.ts`：接入本地 provider。
+- 依赖：新增 `@huggingface/transformers@^4.3.2`。
+
+用法：
+
+```bash
+npm run build-kb -- --dir knowledge --db data/agent.db   # 解析 494 条
+npm run embed -- --local --db data/agent.db              # 生成 494 条向量（本地 MiniLM）
+```
+
+注意：`all-MiniLM-L6-v2` 是英文模型，中文语义一般；要更好中文效果把 `LOCAL_EMBEDDING_MODEL` 换成 `Xenova/bge-small-zh-v1.5`。
+
 ### `17acaf2` fix(ts): handle object output from sub-agent in diagnose_answer
 
 - 修复 `diagnose-answer.ts`：子 Agent 的 `parseOutput` 返回已解析对象后，工具仍按字符串 `.match()` 提取 JSON 导致回退规则，现同时兼容字符串与对象两种输出。
