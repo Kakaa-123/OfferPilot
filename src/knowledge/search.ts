@@ -4,6 +4,8 @@ import type { KnowledgeEntry, SearchOptions, SearchResult } from './types.js';
 export interface EmbeddingProvider {
   embed(text: string): Promise<number[]>;
   embedBatch(texts: string[]): Promise<number[][]>;
+  /** 检索时给 query 侧使用的 embedding（可选，默认退回 embed）。bge-* 系列需要 query 指令前缀。 */
+  embedQuery?(text: string): Promise<number[]>;
   dimensions: number;
   model: string;
 }
@@ -43,9 +45,10 @@ export class KnowledgeSearch {
 
   private ftsSearch(query: string, dimension: string | undefined, limit: number): SearchResult[] {
     const ftsQuery = query
-      .replace(/[^\w一-鿿\s]/g, ' ')
+      .replace(/[^\w\u4e00-\u9fff\s]/g, ' ')
       .split(/\s+/)
       .filter(Boolean)
+      .filter((term) => term.length >= 3) // trigram 需要 >= 3 字符
       .map((term) => `"${term}"`)
       .join(' OR ');
 
@@ -71,7 +74,7 @@ export class KnowledgeSearch {
 
     return rows.map((row) => ({
       entry: this.rowToEntry(row),
-      score: Math.abs(row.rank),
+      score: 1 / (1 + Math.abs(row.rank)), // BM25 rank 归一化到 0~1，与 embedding 余弦可比较
       matchType: 'fts' as const,
     }));
   }
@@ -88,7 +91,9 @@ export class KnowledgeSearch {
       return this.likeFallback(query, dimension, limit);
     }
 
-    const queryVector = await this.embeddingProvider.embed(query);
+    const queryVector = this.embeddingProvider.embedQuery
+      ? await this.embeddingProvider.embedQuery(query)
+      : await this.embeddingProvider.embed(query);
 
     let sql = `
       SELECT e.vector, e.knowledge_id, k.*
@@ -142,7 +147,7 @@ export class KnowledgeSearch {
 
     const texts = rows.map((row) => {
       const entry = this.rowToEntry(row);
-      return `${entry.title}\n${entry.content}\n${entry.question ?? ''}`;
+      return embedTextForEntry(entry);
     });
 
     const batchSize = 100;
@@ -224,19 +229,29 @@ export class KnowledgeSearch {
   }
 
   private mergeResults(fts: SearchResult[], emb: SearchResult[], limit: number): SearchResult[] {
-    const seen = new Set<string>();
-    const merged: SearchResult[] = [];
+    // Reciprocal Rank Fusion：按通道内名次加权，避免 BM25 rank 与余弦分数尺度不同互相淹没。
+    const K = 60;
+    const scoreMap = new Map<string, { entry: KnowledgeEntry; score: number }>();
 
-    const all = [...fts, ...emb].sort((a, b) => b.score - a.score);
+    const addChannel = (results: SearchResult[]) => {
+      results.forEach((result, rank) => {
+        const contribution = 1 / (K + rank + 1);
+        const existing = scoreMap.get(result.entry.id);
+        if (existing) {
+          existing.score += contribution;
+        } else {
+          scoreMap.set(result.entry.id, { entry: result.entry, score: contribution });
+        }
+      });
+    };
 
-    for (const result of all) {
-      if (seen.has(result.entry.id)) continue;
-      seen.add(result.entry.id);
-      merged.push({ ...result, matchType: 'hybrid' });
-      if (merged.length >= limit) break;
-    }
+    addChannel(fts);
+    addChannel(emb);
 
-    return merged;
+    return [...scoreMap.values()]
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit)
+      .map((r) => ({ entry: r.entry, score: r.score, matchType: 'hybrid' as const }));
   }
 
   insert(entry: KnowledgeEntry): void {
@@ -299,4 +314,13 @@ export class KnowledgeSearch {
       tags: (row.tags as string)?.split(',').filter(Boolean),
     };
   }
+}
+
+/**
+ * 题库类知识条目以「问题文本」为检索锚点（用户的问法是原始问题的语义改写），
+ * 避免让上千字的高分答案稀释问题本身的语义信号；无 question 的文档退回标题 + 正文。
+ */
+function embedTextForEntry(entry: KnowledgeEntry): string {
+  if (entry.question) return entry.question;
+  return `${entry.title}\n${entry.content}`;
 }

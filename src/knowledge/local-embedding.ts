@@ -4,10 +4,9 @@ import type { EmbeddingProvider } from './search.js';
 // 国内无法直连 huggingface.co，走镜像下载模型权重
 env.remoteHost = 'https://hf-mirror.com';
 
-// 最快/最小的本地 embedding 模型（384 维）。若要更好中文效果，可换成
-// 'Xenova/bge-small-zh-v1.5'（512 维，稍大）或
-// 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'（384 维，多语言）。
-export const LOCAL_EMBEDDING_MODEL = 'Xenova/all-MiniLM-L6-v2';
+// 中文语义检索用中文模型 bge-small-zh-v1.5（512 维）。若追求速度可换回
+// 'Xenova/all-MiniLM-L6-v2'（384 维，英文为主，中文语义差）。
+export const LOCAL_EMBEDDING_MODEL = 'Xenova/bge-small-zh-v1.5';
 
 type Extractor = (
   text: string,
@@ -23,7 +22,7 @@ export function getLocalEmbeddingProvider(): LocalEmbeddingProvider {
 }
 
 export class LocalEmbeddingProvider implements EmbeddingProvider {
-  dimensions = 384;
+  dimensions = 512;
   model = LOCAL_EMBEDDING_MODEL;
   private extractorPromise: Promise<Extractor> | null = null;
 
@@ -38,6 +37,11 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
     const extractor = await this.getExtractor();
     const out = await extractor(text, { pooling: 'mean', normalize: true });
     return Array.from(out.data as ArrayLike<number>);
+  }
+
+  async embedQuery(text: string): Promise<number[]> {
+    // bge-*-v1.5 检索任务要求 query 侧加指令前缀，passage 侧不加，可明显提升召回。
+    return this.embed(`为这个句子生成表示以用于检索相关文章：${text}`);
   }
 
   async embedBatch(texts: string[]): Promise<number[][]> {

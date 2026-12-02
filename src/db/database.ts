@@ -32,7 +32,8 @@ export function initSchema(db: Database.Database): void {
     CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
       title, content, question, expert_answer, tags,
       content='knowledge',
-      content_rowid='rowid'
+      content_rowid='rowid',
+      tokenize='trigram'
     );
 
     CREATE TRIGGER IF NOT EXISTS knowledge_ai AFTER INSERT ON knowledge BEGIN
