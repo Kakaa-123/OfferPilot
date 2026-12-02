@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import chalk from 'chalk';
 import { createApp } from './app.js';
 import { openDatabase, initSchema } from './db/index.js';
-import { parseKnowledgeDir, OpenAIEmbeddingProvider } from './knowledge/index.js';
+import { parseKnowledgeDir, OpenAIEmbeddingProvider, type EmbeddingProvider } from './knowledge/index.js';
 import { KnowledgeSearch } from './knowledge/search.js';
 
 const program = new Command();
@@ -131,27 +131,34 @@ program
 
 program
   .command('embed')
-  .description('为知识库生成 embedding 向量索引（需要 OPENAI_API_KEY）')
+  .description('为知识库生成 embedding 向量索引（默认 OpenAI，--local 用本地模型）')
   .option('--db <path>', '数据库路径', 'data/agent.db')
-  .option('--model <model>', 'Embedding 模型', 'text-embedding-3-small')
+  .option('--model <model>', 'Embedding 模型（OpenAI）', 'text-embedding-3-small')
+  .option('--local', '使用本地 embedding 模型（无需 API key）')
   .action(async (opts) => {
-    if (!process.env.OPENAI_API_KEY) {
-      console.error(chalk.red('错误: 需要设置 OPENAI_API_KEY 环境变量'));
-      process.exit(1);
-    }
-
     const dbPath = resolve(opts.db);
     const db = openDatabase(dbPath);
     initSchema(db);
 
-    const embeddingProvider = new OpenAIEmbeddingProvider({ model: opts.model });
+    let embeddingProvider: EmbeddingProvider;
+    if (opts.local) {
+      const { getLocalEmbeddingProvider } = await import('./knowledge/local-embedding.js');
+      embeddingProvider = getLocalEmbeddingProvider();
+    } else {
+      if (!process.env.OPENAI_API_KEY) {
+        console.error(chalk.red('错误: 需要设置 OPENAI_API_KEY 环境变量，或用 --local 走本地模型'));
+        process.exit(1);
+      }
+      embeddingProvider = new OpenAIEmbeddingProvider({ model: opts.model });
+    }
+
     const search = new KnowledgeSearch(db, embeddingProvider);
 
     const total = search.count();
     console.log(chalk.dim(`知识库共 ${total} 条，开始生成 embedding...`));
 
     const indexed = await search.indexEmbeddings();
-    console.log(chalk.green(`完成: 新生成 ${indexed} 条 embedding 向量 (模型: ${opts.model})`));
+    console.log(chalk.green(`完成: 新生成 ${indexed} 条 embedding 向量 (模型: ${embeddingProvider.model})`));
     db.close();
   });
 

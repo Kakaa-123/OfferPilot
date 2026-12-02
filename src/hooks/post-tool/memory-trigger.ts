@@ -17,7 +17,7 @@ export function createMemoryTriggerHook(triggers: MemoryTriggers): Hook {
         const keyMissing = ctx.metadata.get('diagnosisKeyMissing');
 
         if (typeof overallScore === 'number') {
-          triggers.afterSingleQuestion(
+          await triggers.afterSingleQuestion(
             question,
             { overallScore, keyMissing: Array.isArray(keyMissing) ? keyMissing.map(String) : [] },
             dimension,

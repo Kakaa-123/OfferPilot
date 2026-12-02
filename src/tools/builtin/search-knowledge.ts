@@ -71,9 +71,17 @@ export const searchKnowledge: ToolDefinition = {
       try {
         const { openDatabase } = await import('../../db/database.js');
         const { KnowledgeSearch } = await import('../../knowledge/search.js');
+        const { getLocalEmbeddingProvider } = await import('../../knowledge/local-embedding.js');
         const db = openDatabase(dbPath);
-        const search = new KnowledgeSearch(db);
-        const results = search.search({ query, dimension, limit });
+        const search = new KnowledgeSearch(db, getLocalEmbeddingProvider());
+
+        let results;
+        try {
+          results = await search.searchAsync({ query, dimension, limit });
+        } catch {
+          // 本地模型不可用时退回纯 FTS，仍用真实数据库
+          results = search.search({ query, dimension, limit, method: 'fts' });
+        }
         db.close();
         return {
           success: true,

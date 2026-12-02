@@ -21,13 +21,20 @@ export class MemoryStore {
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         expires_at TEXT,
-        access_count INTEGER NOT NULL DEFAULT 0
+        access_count INTEGER NOT NULL DEFAULT 0,
+        embedding BLOB
       );
 
       CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(type);
       CREATE INDEX IF NOT EXISTS idx_memories_key ON memories(key);
       CREATE INDEX IF NOT EXISTS idx_memories_type_key ON memories(type, key);
     `);
+
+    // 兼容旧库：补 embedding 列
+    const cols = this.db.pragma('table_info(memories)') as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'embedding')) {
+      this.db.exec('ALTER TABLE memories ADD COLUMN embedding BLOB');
+    }
   }
 
   create(type: MemoryType, key: string, value: unknown): string {
@@ -126,6 +133,32 @@ export class MemoryStore {
       "DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at <= datetime('now')"
     ).run();
     return result.changes;
+  }
+
+  setEmbedding(id: string, vector: number[]): void {
+    const buf = Buffer.alloc(vector.length * 4);
+    for (let i = 0; i < vector.length; i++) buf.writeFloatLE(vector[i], i * 4);
+    this.db.prepare('UPDATE memories SET embedding = ? WHERE id = ?').run(buf, id);
+  }
+
+  getEmbedded(type?: MemoryType): Array<{ entry: MemoryEntry; vector: number[] }> {
+    let sql = 'SELECT * FROM memories WHERE embedding IS NOT NULL';
+    const params: unknown[] = [];
+    if (type) {
+      sql += ' AND type = ?';
+      params.push(type);
+    }
+    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown> & { embedding: Buffer }>;
+    return rows.map((row) => ({
+      entry: this.rowToEntry(row),
+      vector: this.deserializeVector(row.embedding),
+    }));
+  }
+
+  private deserializeVector(buf: Buffer): number[] {
+    const v: number[] = [];
+    for (let i = 0; i < buf.length; i += 4) v.push(buf.readFloatLE(i));
+    return v;
   }
 
   getStats(): { total: number; byType: Record<string, number> } {

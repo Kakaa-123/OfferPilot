@@ -68,9 +68,9 @@ export class AgentLoop {
 
     log.info('run started', { messageLength: userMessage.length });
 
-    // 召回记忆注入 Context
+    // 召回记忆注入 Context（向量召回）
     if (memoryRetriever) {
-      const memories = memoryRetriever.retrieveForDiagnosis(userMessage);
+      const memories = await memoryRetriever.retrieveForDiagnosisAsync(userMessage);
       const profileText = memoryRetriever.formatForContext(memories);
       if (profileText) cm.setProfile(profileText);
     }

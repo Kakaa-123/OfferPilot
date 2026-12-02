@@ -7,6 +7,7 @@ import { createToolRegistry } from './tools/index.js';
 import { PermissionGate, AuditLogger } from './permission/index.js';
 import { SessionManager, CheckpointManager, SessionRestorer } from './session/index.js';
 import { MemoryStore, MemoryRetriever, MemoryTriggers } from './memory/index.js';
+import { getLocalEmbeddingProvider } from './knowledge/index.js';
 import { AgentLoop } from './agent/index.js';
 import { Dispatcher } from './agent/dispatcher.js';
 import { Compressor, DEFAULT_CONTEXT_CONFIG } from './context/index.js';
@@ -110,8 +111,9 @@ export function createApp(opts?: AppOptions) {
   const metricCollector = new MetricCollector();
   const sessionManager = opts?.sessionManager ?? new SessionManager(opts?.sessionDbPath ?? 'data/sessions.db');
   const memoryStore = opts?.memoryStore ?? new MemoryStore(opts?.memoryDbPath ?? 'data/memory.db');
-  const memoryRetriever = new MemoryRetriever(memoryStore);
-  const memoryTriggers = new MemoryTriggers(memoryStore);
+  const embeddingProvider = getLocalEmbeddingProvider();
+  const memoryRetriever = new MemoryRetriever(memoryStore, embeddingProvider);
+  const memoryTriggers = new MemoryTriggers(memoryStore, embeddingProvider);
   const checkpointManager = new CheckpointManager(sessionManager.database, 5);
   const restorer = new SessionRestorer(sessionManager, checkpointManager);
 
