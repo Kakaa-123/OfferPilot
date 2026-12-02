@@ -4,6 +4,27 @@
 
 ## 改动记录（按 commit，最新在上）
 
+### `d4adf21` feat(ts): improve KB retrieval recall (trigram FTS + bge query prefix + question-focused embedding + RRF)
+
+- `db/database.ts`：FTS5 加 `tokenize='trigram'`（默认 `unicode61` 不切中文，整段连续中文只算一个 token，中文关键词检索基本失效；trigram 按 3 字滑动窗口切分，中文子串/关键词能命中）。
+- `knowledge/search.ts`：
+  - `EmbeddingProvider` 新增可选 `embedQuery()`（bge 系 query 侧要加指令前缀，passage 侧不加）；
+  - 检索时 query 优先走 `embedQuery`；
+  - 建索引文本从 `title+content+question` 改为「有 question 就只嵌 question」——上千字高手答会稀释问题本身的语义信号，降低改写型 query 的召回；
+  - `mergeResults` 改为 Reciprocal Rank Fusion（按通道内名次加权），避免 BM25 rank 与余弦分数尺度不同互相淹没。
+- `knowledge/local-embedding.ts`：模型从 `all-MiniLM-L6-v2`（英文为主，中文语义差）换成 `Xenova/bge-small-zh-v1.5`（512 维中文），并实现 `embedQuery`（前缀 `为这个句子生成表示以用于检索相关文章：`）。
+- `scripts/eval-kb.ts`：新增 12 条中文「语义改写 query → 原题库问题」的可复现评测脚本，输出 fts / embedding / hybrid 三通道 recall@k + MRR。
+
+评测（12 条语义改写 query，`npx tsx scripts/eval-kb.ts`）：
+
+| 通道 | recall@1 | recall@3 | recall@5 | MRR |
+|---|---|---|---|---|
+| fts（trigram） | 50% | 67% | 67% | 0.583 |
+| embedding（bge） | 58% | 83% | 92% | 0.701 |
+| hybrid（RRF） | 58% | 92% | **100%** | **0.771** |
+
+对比上一版（`all-MiniLM-L6-v2` + 原始分数合并）：embedding recall@5 75%→92%，hybrid recall@5 67%→100%。
+
 ### `59a388a` feat(ts): local MiniLM embedding + knowledge hybrid search + memory vector recall
 
 - `knowledge/local-embedding.ts`：新增 `LocalEmbeddingProvider`（`@huggingface/transformers` 本地跑 `Xenova/all-MiniLM-L6-v2`，384 维，走 `hf-mirror.com` 镜像，进程内单例）。
@@ -116,14 +137,15 @@ npm run embed -- --local --db data/agent.db              # 生成 494 条向量�
 ## 测试
 
 - `tsc --noEmit` ✅
-- `vitest run tests/unit` + `tests/e2e`：**110/110** ✅
+- `vitest run tests/unit` + `tests/e2e`：**111/111** ✅
 - 线上端到端（真实 DeepSeek）：会话、SSE、FTS 检索、子 Agent LLM 诊断 ✅
 
 ## 快速运行
 
 ```bash
 npm install
-npm run build-kb -- --dir knowledge --db data/agent.db
+npm run build-kb -- --dir knowledge --db data/agent.db   # 解析知识库（494 条）
+npm run embed -- --local --db data/agent.db              # 生成本地 bge 语义向量（混合检索需要）
 DB_PATH=data/agent.db PORT=3002 npm run serve:legacy
 ```
 
